@@ -1,0 +1,16 @@
+# Two upstream checkouts live here but are not part of this repo:
+#   relate/   — clone of relatedb/relate at the commit pinned in
+#               src/relate-wasm/MANIFEST.json (plus patches/0001-…)
+#   duragres/ — reference implementation, separate project
+duragres/
+relate/
+
+node_modules/
+.alchemy/
+
+# build + local noise
+dist/
+*.log
+.DS_Store
+.env
+.env.*
