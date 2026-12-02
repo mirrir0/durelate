@@ -33,6 +33,12 @@ export const discovery = (origin: string) => ({
     openapi: `${origin}/openapi.json`,
     schema: `${origin}/graphs/{id}/schema`,
     audit: `${origin}/graphs/{id}/audit`,
+    // A graph speaks one dialect, fixed at creation. A client that only knows
+    // Cypher can check this before it sends a statement.
+    engines: [
+      { engine: "relate", dialect: "cypher" },
+      { engine: "sqlite", dialect: "sql" },
+    ],
   },
 });
 
@@ -84,8 +90,9 @@ export function acceptsContentType(value: string | null): boolean {
 export type AccessMode = "READ" | "WRITE";
 
 export interface V2Statement {
+  dialect?: string;
   statement?: string;
-  parameters?: Record<string, unknown>;
+  parameters?: Record<string, unknown> | unknown[];
   maxExecutionTime?: number;
   accessMode?: AccessMode;
 }
@@ -111,7 +118,7 @@ export function parseStatement(
     return { error: { code: "Neo.ClientError.Request.Invalid", message: "body must be a JSON object" } };
   }
 
-  const { statement, parameters, maxExecutionTime, accessMode } = body as Record<string, unknown>;
+  const { statement, parameters, maxExecutionTime, accessMode, dialect } = body as Record<string, unknown>;
   if (statement !== undefined && (typeof statement !== "string" || statement.trim() === "")) {
     return {
       error: { code: "Neo.ClientError.Request.Invalid", message: "statement must be a non-empty string" },
@@ -120,9 +127,11 @@ export function parseStatement(
   if (options.requireStatement && typeof statement !== "string") {
     return { error: { code: "Neo.ClientError.Request.Invalid", message: "statement is required" } };
   }
-  if (parameters !== undefined && !isRecord(parameters)) {
+  // Cypher parameters are named (an object); SQL's are positional (an array).
+  // The host accepts both and lets the engine decide which it can bind.
+  if (parameters !== undefined && !isRecord(parameters) && !Array.isArray(parameters)) {
     return {
-      error: { code: "Neo.ClientError.Request.Invalid", message: "parameters must be an object" },
+      error: { code: "Neo.ClientError.Request.Invalid", message: "parameters must be an object or an array" },
     };
   }
   if (maxExecutionTime !== undefined && typeof maxExecutionTime !== "number") {
@@ -140,9 +149,14 @@ export function parseStatement(
     };
   }
 
+  if (dialect !== undefined && typeof dialect !== "string") {
+    return { error: { code: "Neo.ClientError.Request.Invalid", message: "dialect must be a string" } };
+  }
+
   return {
     ...(typeof statement === "string" ? { statement } : {}),
-    ...(isRecord(parameters) ? { parameters } : {}),
+    ...(typeof dialect === "string" ? { dialect } : {}),
+    ...(isRecord(parameters) || Array.isArray(parameters) ? { parameters } : {}),
     ...(typeof maxExecutionTime === "number" ? { maxExecutionTime } : {}),
     ...(typeof accessMode === "string" ? { accessMode: accessMode.toUpperCase() as AccessMode } : {}),
   };

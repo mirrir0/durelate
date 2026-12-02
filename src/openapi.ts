@@ -292,7 +292,17 @@ export const openapi = (origin: string) => ({
         security: tenantAuth,
         requestBody: jsonBody({
           type: "object",
-          properties: { name: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{1,62}$" } },
+          properties: {
+            name: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{1,62}$" },
+            engine: {
+              type: "string",
+              enum: ["relate", "sqlite"],
+              default: "relate",
+              description:
+                "Fixed at creation: it decides the store's format, the dialect the graph speaks " +
+                "(`cypher` or `sql`) and the snapshot format it exports (`DRLI1` or `SQLITE1`).",
+            },
+          },
         }),
         responses: {
           "201": ok("the graph, its id and its owner token", {
@@ -300,6 +310,7 @@ export const openapi = (origin: string) => ({
             properties: {
               id: { type: "string" },
               name: { type: ["string", "null"] },
+              engine: { type: "string", enum: ["relate", "sqlite"] },
               token: { type: "string" },
               url: { type: "string" },
             },
@@ -427,6 +438,17 @@ export const openapi = (origin: string) => ({
         responses: { "200": ok("before / after / folded bytes"), ...errors },
       },
     },
+    "/graphs/{id}/wipe": {
+      post: {
+        summary: "Archive, then empty the store (owner)",
+        description:
+          "Writes a `pre-delete` snapshot, then drops every table the engine owns. The id, the " +
+          "tokens and the archive survive: a wipe empties the data, not the graph.",
+        security: [{ owner: [] }],
+        parameters: [idPath],
+        responses: { "200": ok("wiped, with the pre-image's id"), ...errors },
+      },
+    },
     "/graphs/{id}/export": {
       post: {
         summary: "Snapshot to D1 + R2 (owner)",
@@ -535,7 +557,22 @@ export const openapi = (origin: string) => ({
                 required: ["statement"],
                 properties: {
                   statement: { type: "string" },
-                  parameters: { type: "object", additionalProperties: true },
+                  parameters: {
+                    oneOf: [
+                      { type: "object", additionalProperties: true },
+                      { type: "array", items: {} },
+                    ],
+                    description:
+                      "Cypher parameters are named (an object); SQL's are positional (an array). " +
+                      "The engine binds whichever its dialect takes.",
+                  },
+                  dialect: {
+                    type: "string",
+                    enum: ["cypher", "sql"],
+                    description:
+                      "Optional assertion. The graph's dialect is fixed by its engine; a mismatch " +
+                      "is refused with `Neo.ClientError.Request.Invalid`.",
+                  },
                   maxExecutionTime: { type: "integer", description: "milliseconds" },
                 },
               },

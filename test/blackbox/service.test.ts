@@ -244,3 +244,91 @@ describe("destruction", () => {
     expect((await query(doomed.token, "RETURN 1", { id: doomed.id })).status).toBe(404);
   });
 });
+
+/**
+ * The second engine, over the same wire.
+ *
+ * A sql graph is not a different service: it is the same control plane, the
+ * same credentials and the same snapshot archive, with a different dialect and
+ * a different schema shape. That is the whole claim, so this block exercises
+ * exactly the parts a consumer would branch on.
+ */
+describe("a sql graph", () => {
+  const sqlGraph = { id: "", token: "" };
+
+  const run = async (statement: string, params?: unknown[]): Promise<Response> =>
+    call(
+      `/db/${sqlGraph.id}/query/v2`,
+      json("POST", { statement, ...(params ? { parameters: params } : {}) }, sqlGraph.token),
+    );
+
+  beforeAll(async () => {
+    const minted = await call("/graphs", json("POST", { name: unique("ledger"), engine: "sqlite" }, tenantKey));
+    expect(minted.status).toBe(201);
+    const body = (await minted.json()) as Graph & { engine: string };
+    expect(body.engine).toBe("sqlite");
+    sqlGraph.id = body.id;
+    sqlGraph.token = body.token;
+  });
+
+  it("runs SQL with positional parameters", async () => {
+    expect((await run("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")).status).toBe(200);
+    expect((await run("INSERT INTO notes (id, body) VALUES (?, ?)", [1, "hello"])).status).toBe(200);
+    const selected = await run("SELECT id, body FROM notes");
+    expect(selected.status).toBe(200);
+    const body = (await selected.json()) as { data: { fields: string[]; values: unknown[][] } };
+    expect(body.data.fields).toEqual(["id", "body"]);
+    expect(body.data.values).toEqual([[1, "hello"]]);
+  });
+
+  it("publishes a relational schema document", async () => {
+    const response = await call(`/graphs/${sqlGraph.id}/schema`, {
+      headers: { authorization: `Bearer ${sqlGraph.token}` },
+    });
+    expect(response.status).toBe(200);
+    const document = (await response.json()) as {
+      shape: string;
+      version: string;
+      tables: Array<{ name: string; columns: Array<{ name: string }> }>;
+    };
+    expect(document.shape).toBe("relational");
+    expect(document.version).toBe(response.headers.get("x-durelate-schema-version") ?? "");
+    expect(document.tables.map((table) => table.name)).toContain("notes");
+  });
+
+  it("refuses the other dialect", async () => {
+    const response = await call(
+      `/db/${sqlGraph.id}/query/v2`,
+      json("POST", { statement: "SELECT 1", dialect: "cypher" }, sqlGraph.token),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { errors: Array<{ code: string }> };
+    expect(body.errors[0]!.code).toBe("Neo.ClientError.Request.Invalid");
+  });
+
+  it("archives a SQLITE1 snapshot and restores it", async () => {
+    const exported = await call(`/graphs/${sqlGraph.id}/export`, json("POST", {}, sqlGraph.token));
+    expect(exported.status).toBe(201);
+    const snapshot = ((await exported.json()) as { snapshot: { id: string; format: string } }).snapshot;
+    expect(snapshot.format).toBe("SQLITE1");
+
+    expect((await run("DELETE FROM notes")).status).toBe(200);
+    const restored = await call(`/graphs/${sqlGraph.id}/import`, json("POST", { snapshotId: snapshot.id }, sqlGraph.token));
+    expect(restored.status).toBe(200);
+
+    const after = await run("SELECT COUNT(*) FROM notes");
+    const body = (await after.json()) as { data: { values: unknown[][] } };
+    expect(body.data.values).toEqual([[1]]);
+  });
+
+  it("declares that it has no managed transactions", async () => {
+    const begun = await call(`/db/${sqlGraph.id}/query/v2/tx`, json("POST", {}, sqlGraph.token));
+    expect(begun.status).toBe(501);
+  });
+
+  it("destroys like any other graph", async () => {
+    const destroyed = await call(`/graphs/${sqlGraph.id}`, json("DELETE", undefined, sqlGraph.token));
+    expect(destroyed.status).toBe(200);
+    expect((await run("SELECT 1")).status).toBe(404);
+  });
+});

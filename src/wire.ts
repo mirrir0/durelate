@@ -15,6 +15,8 @@
  * The wire version. Bumped when a *breaking* change lands; additive fields do
  * not bump it. The v2 statement shape is Neo4j's, and stays theirs.
  */
+import type { EngineResult } from "./engines/types.ts";
+
 export const WIRE_VERSION = "1";
 
 /** The engine build the wire speaks to. One place; the schema cites it. */
@@ -39,6 +41,36 @@ export interface WireEnvelope {
 }
 
 export const parseEnvelope = (json: string): WireEnvelope => JSON.parse(json) as WireEnvelope;
+
+/**
+ * The envelope a result is published as.
+ *
+ * The engine's own fields are carried, not translated: `columns`, `rows`,
+ * `stats`, `notifications`, `plan` are the engine's vocabulary, and the
+ * classification fields are the ones the engine produced. What the host adds
+ * is the guarantee that every engine publishes this shape and no other.
+ */
+export const envelopeOf = (result: EngineResult): WireEnvelope => ({
+  columns: result.columns,
+  ...(result.columnTypes ? { columnTypes: result.columnTypes } : {}),
+  rows: result.rows,
+  stats: result.stats,
+  ...(result.notifications ? { notifications: result.notifications } : {}),
+  ...(result.elapsed_ms !== undefined ? { elapsed_ms: result.elapsed_ms } : {}),
+  ...(result.plan !== undefined ? { plan: result.plan } : {}),
+  error: result.error ? result.error.message : null,
+  ...(result.error
+    ? {
+        errorCode: result.error.code,
+        ...(result.error.gqlStatus ? { errorGqlStatus: result.error.gqlStatus } : {}),
+        ...(result.error.stage ? { errorStage: result.error.stage } : {}),
+        ...(result.error.retryable !== undefined ? { errorRetryable: result.error.retryable } : {}),
+      }
+    : {}),
+});
+
+/** The same envelope, serialised — what a route writes to the wire. */
+export const envelopeJson = (result: EngineResult): string => JSON.stringify(envelopeOf(result));
 
 /** A durelate-shaped error body: Neo4j's `errors` array, one entry. */
 export interface WireError {
@@ -94,6 +126,7 @@ export const Codes = {
   txExpired: "Neo.ClientError.Transaction.TransactionTimedOut",
   txTooMany: "Neo.ClientError.Transaction.TransactionLimitExceeded",
   txFailed: "Neo.ClientError.Transaction.TransactionFailed",
+  txUnsupported: "Neo.ClientError.Request.Invalid",
   graphExists: "Neo.ClientError.Schema.ConstraintValidationFailed",
   conflict: "Neo.ClientError.Request.Invalid",
   registryUnavailable: "Neo.TransientError.General.DatabaseUnavailable",

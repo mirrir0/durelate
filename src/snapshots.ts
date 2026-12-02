@@ -37,6 +37,8 @@ export interface SnapshotRecord {
   chunks: number;
   sha256: string;
   r2_key: string | null;
+  /** The engine's snapshot format tag (`DRLI1`, `SQLITE1`). */
+  format: string | null;
 }
 
 export const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
@@ -46,7 +48,7 @@ export const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
 
 export async function saveSnapshot(
   env: { DB: D1Database; SNAPSHOTS: R2Bucket },
-  snapshot: { graph: string; tenantId: string; kind: SnapshotKind },
+  snapshot: { graph: string; tenantId: string; kind: SnapshotKind; format?: string },
   bytes: Uint8Array,
 ): Promise<SnapshotRecord> {
   const id = newSnapshotId();
@@ -60,8 +62,8 @@ export async function saveSnapshot(
   const chunkCount = Math.max(1, Math.ceil(bytes.length / CHUNK));
   const statements: D1PreparedStatement[] = [
     env.DB.prepare(
-      `INSERT INTO snapshots (id, graph, tenant_id, kind, created_at, bytes, chunks, sha256, r2_key)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO snapshots (id, graph, tenant_id, kind, created_at, bytes, chunks, sha256, r2_key, format)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       id,
       snapshot.graph,
@@ -72,6 +74,7 @@ export async function saveSnapshot(
       chunkCount,
       digest,
       r2Key,
+      snapshot.format ?? null,
     ),
   ];
   for (let seq = 0; seq < chunkCount; seq++) {
@@ -96,6 +99,7 @@ export async function saveSnapshot(
     chunks: chunkCount,
     sha256: digest,
     r2_key: r2Key,
+    format: snapshot.format ?? null,
   };
 }
 
@@ -145,7 +149,7 @@ export async function listSnapshots(
   limit = 50,
 ): Promise<SnapshotRecord[]> {
   const { results } = await env.DB.prepare(
-    `SELECT id, graph, tenant_id, kind, created_at, bytes, chunks, sha256, r2_key
+    `SELECT id, graph, tenant_id, kind, created_at, bytes, chunks, sha256, r2_key, format
        FROM snapshots WHERE graph = ? ORDER BY created_at DESC LIMIT ?`,
   )
     .bind(graph, limit)

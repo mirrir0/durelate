@@ -67,10 +67,19 @@ describe("parseStatement", () => {
     ).toEqual({ statement: "RETURN $n", parameters: { n: 1 }, maxExecutionTime: 250 });
   });
 
-  it("refuses a non-object body, an empty statement and array parameters", () => {
-    for (const body of [[], { statement: "" }, { statement: "RETURN 1", parameters: [] }]) {
+  it("refuses a non-object body, an empty statement and a non-list of parameters", () => {
+    for (const body of [[], { statement: "" }, { statement: "RETURN 1", parameters: 7 }]) {
       expect("error" in parseStatement(body, { requireStatement: true })).toBe(true);
     }
+  });
+
+  it("keeps positional parameters, which is what SQL binds", () => {
+    // Cypher's parameters are named, SQL's are positional. The host carries
+    // either and lets the engine bind; refusing arrays here would make the SQL
+    // dialect unreachable through the wire.
+    expect(
+      parseStatement({ statement: "SELECT ?", parameters: [1, "a"] }, { requireStatement: true }),
+    ).toEqual({ statement: "SELECT ?", parameters: [1, "a"] });
   });
 
   it("normalises accessMode and refuses anything else", () => {

@@ -30,16 +30,23 @@ curl -s -u "neo4j:ok_…" -H 'content-type: application/json' \
 ```
 Worker (control plane)            Durable Object (one per graph)
   POST /tenants       mint          Graph
-  POST /graphs        mint   ────►  relate_bg.wasm (upstream + four patches)
-  POST /db/:id/query/v2             over a SQLite VFS in ctx.storage
-  POST /graphs/:id/query              • tokens (owner + data, hashed)
-  POST /graphs/:id/schema             • transactions (begin/commit/rollback)
-  POST /graphs/:id/export             • audit ring (statements, never values)
-  POST /graphs/:id/import             • checkpoint alarm
+  POST /graphs        mint   ────►  engine: "relate" | "sqlite"
+  POST /db/:id/query/v2               • relate_bg.wasm over a SQLite VFS
+  POST /graphs/:id/query              • or the object's own SQLite
+  POST /graphs/:id/schema             • tokens (owner + data, hashed)
+  POST /graphs/:id/export             • transactions (relate only)
+  POST /graphs/:id/import             • audit ring (statements, never values)
+  POST /graphs/:id/wipe               • checkpoint alarm
         │
         ├─► D1   tenants, graph index, snapshots, control events
         └─► R2   snapshot mirror (bulk bytes)
 ```
+
+The host is engine-agnostic: identity, credentials, caps, audit, snapshots and
+the wire are the same for every engine. An engine owns a dialect and the bytes
+it stores it in. Two ship — Relate (Cypher) and the object's own SQLite (SQL) —
+and `docs/ENGINES.md` is the contract, the capability matrix, and the measured
+reason PGlite cannot be a third one yet.
 
 ## Why it is built this way
 
@@ -242,11 +249,12 @@ as `declared: false` element types — addressable, with nothing guessed.
 | `POST /tenants` | operator | Create a tenant; the key is shown once. |
 | `GET /tenants` | operator | List tenants. |
 | `DELETE /tenants/:id` | operator | Delete a tenant (`?force` with graphs). |
-| `POST /graphs` | tenant | Mint a graph. `{name?}` → `{id, name, token}`. |
+| `POST /graphs` | tenant | Mint a graph. `{name?, engine?}` → `{id, name, engine, token}`. |
 | `GET /graphs` | tenant | This tenant's graphs (operator: every graph). |
 | `GET /graphs/:id` | owner, data | Size, readiness, token and transaction counts. |
 | `PATCH /graphs/:id` | owner | Rename. Nothing in storage moves. |
 | `DELETE /graphs/:id` | owner | Archive a `pre-delete` image, then destroy. |
+| `POST /graphs/:id/wipe` | owner | Archive, then drop the engine's tables. Identity and tokens survive. |
 | `POST /graphs/:id/query` | owner, data | One statement → wire envelope. |
 | `POST /graphs/:id/script` | owner, data | Many statements → array of envelopes. |
 | `GET /graphs/:id/schema` | owner, data | The schema document (`?counts=true`). |
@@ -263,8 +271,8 @@ as `declared: false` element types — addressable, with nothing guessed.
 | `DELETE /graphs/:id/tokens/:tid` | owner | Revoke a data token. |
 | `POST /graphs/:id/prune` | operator | Drop an inert registry row. |
 | `POST /graphs/adopt` | operator | Re-register a live object. |
-| `POST /db/:id/query/v2` | owner, data | Query API v2 statement. |
-| `POST /db/:id/query/v2/tx…` | owner, data | Managed transactions. |
+| `POST /db/:id/query/v2` | owner, data | Query API v2 statement, in the graph's dialect. |
+| `POST /db/:id/query/v2/tx…` | owner, data | Managed transactions (`relate` only; `501` elsewhere). |
 | `GET /`, `/service`, `/openapi.json` | none | Discovery, route map, contract. |
 
 ## Durability
@@ -376,7 +384,7 @@ The tests are three layers, each proving something the others cannot:
 |---|---|---|
 | `pnpm test:unit` | bun | the pure parts: the graph-type parser, ids/tokens, caps, the v2 translation, audit hashing, the schema document |
 | `pnpm test:workerd` | workerd, in-process | the real object: shim, catalog, image round-trip, schema derivation, tokens, transactions, timeout, audit — real DO SQLite and the real wasm |
-| `pnpm test:blackbox` | against a URL | the wire: mint → query → schema → caps → tx → export/import → delete, as a client sees it. The statement-timeout case lives in the workerd layer only: it is the one behaviour that differs between a local runtime and a deployed Worker (see the limits). |
+| `pnpm test:blackbox` | against a URL | the wire: mint → query → schema → caps → tx → export/import → delete, as a client sees it, for both engines. The statement-timeout case lives in the workerd layer only: it is the one behaviour that differs between a local runtime and a deployed Worker (see the limits). |
 
 `pnpm test:blackbox` needs a running stack (`pnpm dev`, or `DURELATE_URL`).
 
@@ -428,6 +436,15 @@ re-applying the patches, reading a contract failure, and what to do about it —
 
 ## Known limits
 
+- **Capabilities differ by engine, and the wire says so.** A `sqlite` graph has
+  no managed transactions: `state.storage.sql` refuses `BEGIN`/`SAVEPOINT` and
+  offers only a synchronous callback, which cannot stay open across two HTTP
+  requests. It answers `501` rather than pretending. Its read-only credentials
+  are enforced by classifying the statement (a conservative keyword scan outside
+  strings and comments) because there is no read-only connection to open — so a
+  column literally named `delete` is refused. Its parameters are positional
+  (an array); Cypher's are named. `/info` and discovery publish the engine and
+  its dialect, so a consumer can branch once.
 - **The statement budget cannot fire in production.** This is the sharpest
   limit in the system, and it was measured, not guessed. The wasm build has no
   timer thread, so the budget is enforced inline at the engine's cancellation

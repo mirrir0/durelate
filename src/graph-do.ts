@@ -27,17 +27,31 @@
 import { DurableObject } from "cloudflare:workers";
 import { AUDIT_SQL, auditCount, readAudit, recordAudit, statementHash, statementHead } from "./audit.ts";
 import { capsFromEnv, effectiveCaps, envelopeBytesViolation, envelopeViolation } from "./caps.ts";
-import { liveSlots, reclaim } from "./catalog.ts";
 import type { Env } from "./env.ts";
-import { exportImage, importImage } from "./image.ts";
+import { openEngine } from "./engines/index.ts";
+import {
+  DEFAULT_ENGINE,
+  isEngineKind,
+  type EngineKind,
+  type EngineResult,
+  type GraphEngine,
+} from "./engines/types.ts";
 import { newDataToken, parseToken, sameHash, sha256Hex, txId } from "./ids.ts";
-import { isValidGraphName, openGraph, parseEnvelope, type RelateDb } from "./relate.ts";
+import { isValidGraphName } from "./relate.ts";
 import { isWasmTrap } from "./relate-wasm/trap.js";
-import { readSchema } from "./schema.ts";
-import { Codes, fail, json, type WireEnvelope } from "./wire.ts";
+import { Codes, envelopeJson, envelopeOf, fail, json } from "./wire.ts";
 
 const OWNER_KEY = "owner_token_hash";
 const TOKEN_PREFIX = "token:";
+
+/**
+ * Which engine a graph was created with.
+ *
+ * Stored in the object rather than read from D1: the object must be able to
+ * answer a statement when the registry is unreachable, and a graph whose
+ * engine lived only in D1 would be a graph that stops working when D1 does.
+ */
+const ENGINE_KEY = "engine";
 
 /**
  * Fold the WAL once the store has grown this much since the last fold.
@@ -85,7 +99,8 @@ type Principal =
 
 interface TxEntry {
   id: string;
-  wasmId: number;
+  /** The engine's own handle: a wasm id for Relate, a savepoint for SQLite. */
+  engineTx: string;
   mode: Mode;
   created_at: number;
   last_used: number;
@@ -96,7 +111,8 @@ interface TxEntry {
 type Auth = { ok: true; principal: Principal } | { ok: false; response: Response };
 
 export class Graph extends DurableObject<Env> {
-  #db?: RelateDb;
+  #engine?: GraphEngine;
+  #engineKind?: EngineKind;
   #foldedAt = 0;
   /** The one queue every engine-touching request runs on. */
   #queue: Promise<unknown> = Promise.resolve();
@@ -129,14 +145,28 @@ export class Graph extends DurableObject<Env> {
 
     // Claim: idempotent, and refuses to overwrite an existing claim.
     if (url.pathname === "/init" && request.method === "POST") {
-      const { tokenHash } = (await request.json()) as { tokenHash: string };
+      const { tokenHash, engine } = (await request.json()) as { tokenHash: string; engine?: unknown };
       const existing = await this.ctx.storage.get<string>(OWNER_KEY);
       if (existing && !sameHash(existing, tokenHash)) {
         return fail(409, Codes.graphExists, "graph already claimed");
       }
       if (!existing) await this.ctx.storage.put(OWNER_KEY, tokenHash);
+
+      // The engine is chosen once. It decides the store's format, the dialect
+      // the graph speaks and the snapshot it exports, so changing it later is a
+      // new graph, not an update.
+      if (engine !== undefined && !isEngineKind(engine)) {
+        return fail(400, Codes.invalidRequest, "engine must be one of relate, sqlite");
+      }
+      const recorded = await this.ctx.storage.get<EngineKind>(ENGINE_KEY);
+      if (recorded && engine !== undefined && recorded !== engine) {
+        return fail(409, Codes.graphExists, `graph already uses the ${recorded} engine`);
+      }
+      const kind = recorded ?? (engine as EngineKind | undefined) ?? DEFAULT_ENGINE;
+      if (!recorded) await this.ctx.storage.put(ENGINE_KEY, kind);
+
       await this.#ensureSchema();
-      return json({ id: this.#name, claimed: true });
+      return json({ id: this.#name, claimed: true, engine: kind });
     }
 
     if (!isValidGraphName(this.#name)) {
@@ -155,7 +185,7 @@ export class Graph extends DurableObject<Env> {
       // *timeout* is not a trap: it is a typed engine error and must not cost
       // the object.
       if (isWasmTrap(error)) {
-        this.#db = undefined;
+        this.#engine = undefined;
         this.ctx.abort("relate engine trapped");
         return fail(500, Codes.internal, "the graph engine trapped; the object is restarting");
       }
@@ -175,13 +205,13 @@ export class Graph extends DurableObject<Env> {
     }
 
     if (method === "GET" && path === "/info") {
-      const db = await this.#engine();
+      const engine = await this.#openEngine();
       return json({
         id: this.#name,
-        bytes: this.#storeBytes(),
+        bytes: engine.storageBytes(),
         folded_bytes: this.#foldedAt,
-        engine: "relate",
-        ready: db !== undefined,
+        engine: engine.descriptor,
+        ready: true,
         tokens: await this.#tokenCount(),
         transactions: this.#txs.size,
         audit_entries: auditCount(this.ctx.storage.sql),
@@ -273,22 +303,42 @@ export class Graph extends DurableObject<Env> {
 
   // --- statements ----------------------------------------------------------
 
+  /**
+   * One route for both dialects.
+   *
+   * `statement` is the neutral name; `cypher` is accepted because that is what
+   * every existing client and every earlier durelate sends. The dialect itself
+   * is the *graph's*, recorded at creation — a client may assert it and be
+   * told it is wrong, but it cannot pick it.
+   */
   async #statement(request: Request, principal: Principal, script: boolean): Promise<Response> {
     const body = (await request.json().catch(() => null)) as {
+      statement?: unknown;
       cypher?: unknown;
       params?: unknown;
       maxExecutionMs?: unknown;
       accessMode?: unknown;
+      dialect?: unknown;
     } | null;
 
-    if (!body || typeof body.cypher !== "string" || body.cypher.trim() === "") {
-      return fail(400, Codes.invalidRequest, "cypher is required");
+    const statement = typeof body?.statement === "string" ? body.statement : body?.cypher;
+    if (!body || typeof statement !== "string" || statement.trim() === "") {
+      return fail(400, Codes.invalidRequest, "statement is required");
     }
-    const params =
-      body.params && typeof body.params === "object"
-        ? JSON.stringify(body.params)
-        : null;
 
+    const engine = await this.#openEngine();
+    if (body.dialect !== undefined) {
+      const asked = String(body.dialect);
+      if (asked !== engine.descriptor.dialect) {
+        return fail(
+          400,
+          Codes.invalidRequest,
+          `this graph speaks ${engine.descriptor.dialect}, not ${asked}`,
+        );
+      }
+    }
+
+    const params = body.params && typeof body.params === "object" ? JSON.stringify(body.params) : null;
     const mode = this.#resolveMode(principal, body.accessMode);
     const budget = effectiveCaps(
       this.#caps,
@@ -296,80 +346,71 @@ export class Graph extends DurableObject<Env> {
       typeof body.maxExecutionMs === "number" ? body.maxExecutionMs : undefined,
     );
 
-    const db = await this.#engine();
     const started = Date.now();
-    db.set_access_mode(mode === "read");
-    db.set_statement_timeout(budget.maxExecutionMs);
+    const options = { maxExecutionMs: budget.maxExecutionMs, readOnly: mode === "read" };
+
+    let results: EngineResult[];
     try {
-      const envelope = script
-        ? (db.executeScript(body.cypher, params) as unknown as string[])
-        : db.execute(body.cypher, params);
-      await this.#maybeFold(db);
-
-      if (script) {
-        const envelopes = envelope as unknown as string[];
-        const text = JSON.stringify(envelopes);
-        const violation = envelopeBytesViolation(
-          new TextEncoder().encode(text).length,
-          this.#caps.maxEnvelopeBytes,
-        );
-        if (violation) return fail(413, violation.code, violation.message);
-        const totalRows = envelopes.reduce(
-          (sum, item) => sum + (parseEnvelope(item).rows?.length ?? 0),
-          0,
-        );
-        const firstError = envelopes.map(parseEnvelope).find((item) => item.error);
-        await this.#audit(principal, mode, body.cypher, body.params, totalRows, Date.now() - started, firstError?.errorCode ?? null);
-        return new Response(text, { headers: { "content-type": "application/json; charset=utf-8" } });
-      }
-
-      const parsed = parseEnvelope(envelope as unknown as string);
-      const violation = envelopeViolation(
-        { rows: parsed.rows ?? [], bytes: 0 },
-        { maxRows: budget.maxRows, maxExecutionMs: budget.maxExecutionMs },
-      );
-      if (violation) {
-        await this.#audit(principal, mode, body.cypher, body.params, parsed.rows?.length ?? 0, Date.now() - started, violation.code);
-        return fail(400, violation.code, violation.message);
-      }
-      const bytes = new TextEncoder().encode(envelope as unknown as string).length;
-      const sizeViolation = envelopeBytesViolation(bytes, this.#caps.maxEnvelopeBytes);
-      if (sizeViolation) {
-        await this.#audit(principal, mode, body.cypher, body.params, parsed.rows?.length ?? 0, Date.now() - started, sizeViolation.code);
-        return fail(413, sizeViolation.code, sizeViolation.message);
-      }
-      await this.#audit(principal, mode, body.cypher, body.params, parsed.rows?.length ?? 0, Date.now() - started, parsed.errorCode ?? (parsed.error ? "Neo.DatabaseError.General.UnknownError" : null));
-      return new Response(envelope as unknown as string, {
-        headers: { "content-type": "application/json; charset=utf-8" },
-      });
-    } finally {
-      db.set_statement_timeout(null);
-      db.set_access_mode(false);
+      results = script
+        ? engine.script(statement, params, options)
+        : [engine.query(statement, params, options)];
+    } catch (error) {
+      // A bad `params` shape is the client's, not the graph's.
+      return fail(400, Codes.invalidRequest, String((error as Error)?.message ?? error));
     }
+    await this.#maybeFold(engine);
+
+    const text = script ? JSON.stringify(results.map(envelopeOf)) : envelopeJson(results[0]!);
+    const bytes = new TextEncoder().encode(text).length;
+    const totalRows = results.reduce((sum, result) => sum + result.rows.length, 0);
+    const failed = results.find((result) => result.error)?.error ?? null;
+
+    if (script) {
+      const violation = envelopeBytesViolation(bytes, this.#caps.maxEnvelopeBytes);
+      if (violation) {
+        await this.#audit(principal, mode, statement, body.params, totalRows, Date.now() - started, violation.code);
+        return fail(413, violation.code, violation.message);
+      }
+      await this.#audit(principal, mode, statement, body.params, totalRows, Date.now() - started, failed?.code ?? null);
+      return new Response(text, { headers: { "content-type": "application/json; charset=utf-8" } });
+    }
+
+    const result = results[0]!;
+    const violation = envelopeViolation(
+      { rows: result.rows, bytes: 0 },
+      { maxRows: budget.maxRows, maxExecutionMs: budget.maxExecutionMs },
+    );
+    if (violation) {
+      await this.#audit(principal, mode, statement, body.params, result.rows.length, Date.now() - started, violation.code);
+      return fail(400, violation.code, violation.message);
+    }
+    const sizeViolation = envelopeBytesViolation(bytes, this.#caps.maxEnvelopeBytes);
+    if (sizeViolation) {
+      await this.#audit(principal, mode, statement, body.params, result.rows.length, Date.now() - started, sizeViolation.code);
+      return fail(413, sizeViolation.code, sizeViolation.message);
+    }
+    await this.#audit(principal, mode, statement, body.params, result.rows.length, Date.now() - started, failed?.code ?? null);
+    return new Response(text, { headers: { "content-type": "application/json; charset=utf-8" } });
   }
 
   /** The engine's own schema, as a versioned document. */
   async #schema(url: URL): Promise<Response> {
-    const db = await this.#engine();
+    const engine = await this.#openEngine();
     const counts = url.searchParams.get("counts");
-    db.set_statement_timeout(SCHEMA_TIMEOUT_MS);
-    try {
-      const document = await readSchema(
-        (cypher) => parseEnvelope(db.execute(cypher, null)),
-        { graph: this.#name, counts: counts === "1" || counts === "true" },
-      );
-      return json(document, 200, { "x-durelate-schema-version": document.version });
-    } finally {
-      db.set_statement_timeout(null);
-    }
+    const document = await engine.schema({
+      graph: this.#name,
+      counts: counts === "1" || counts === "true",
+    });
+    return json(document, 200, { "x-durelate-schema-version": document.version });
   }
 
   // --- storage operations --------------------------------------------------
 
   async #checkpoint(): Promise<Response> {
-    const db = await this.#engine();
-    const before = this.#storeBytes();
-    this.#fold(db);
+    const engine = await this.#openEngine();
+    const before = engine.storageBytes();
+    engine.checkpoint();
+    this.#foldedAt = engine.storageBytes();
     return json({
       id: this.#name,
       before,
@@ -378,15 +419,22 @@ export class Graph extends DurableObject<Env> {
     });
   }
 
+  /**
+   * The engine's snapshot body, byte for byte.
+   *
+   * The host does not read it: `DRLI1` is Relate's, `SQLITE1` is SQLite's, and
+   * a format the host does not understand is still a format it can archive and
+   * hand back. That is what makes a new engine a plugin rather than a
+   * migration.
+   */
   async #export(): Promise<Response> {
-    const db = await this.#engine();
-    this.#fold(db);
-    const image = exportImage(this.ctx.storage.sql, this.#name);
-    return new Response(image.bytes as unknown as BodyInit, {
+    const engine = await this.#openEngine();
+    const bytes = engine.exportImage();
+    return new Response(bytes as unknown as BodyInit, {
       headers: {
         "content-type": "application/octet-stream",
-        "x-durelate-files": String(image.files),
-        "x-durelate-chunks": String(image.chunks),
+        "x-durelate-format": engine.descriptor.snapshotFormat,
+        "x-durelate-bytes": String(bytes.length),
       },
     });
   }
@@ -398,33 +446,43 @@ export class Graph extends DurableObject<Env> {
       return fail(413, Codes.bodyTooLarge, `snapshot is ${bytes.length} bytes, over the limit of ${limit}`);
     }
 
-    // Drop the engine before touching the tables it owns: a live engine would
-    // write over the restored chunks. The queue makes this atomic with respect
+    // Drop the engine before touching the bytes it owns: a live handle would
+    // write over the restored data. The queue makes this atomic with respect
     // to every query, so no request can be holding the handle we drop.
-    if (this.#db) {
-      this.#db.txCloseAll();
-      this.#db = undefined;
-    }
+    const engine = await this.#openEngine();
+    const format = engine.descriptor.snapshotFormat;
+    engine.close();
+    this.#engine = undefined;
     this.#txs.clear();
-    importImage(this.ctx.storage.sql, bytes, (fn) =>
-      this.ctx.storage.transactionSync(fn),
-    );
+    try {
+      engine.importImage(bytes);
+    } catch (error) {
+      return fail(400, Codes.invalidRequest, String((error as Error)?.message ?? error));
+    }
     this.#foldedAt = 0;
-    return json({ id: this.#name, restored: bytes.length });
+    return json({ id: this.#name, restored: bytes.length, format });
   }
 
   async #wipe(): Promise<Response> {
-    this.#db = undefined;
+    this.#engine?.close();
+    this.#engine = undefined;
     this.#txs.clear();
-    this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(`DELETE FROM relate_chunks`);
-      this.ctx.storage.sql.exec(`DELETE FROM relate_files`);
-    });
+
+    // `deleteAll` drops the engine's tables and the audit ring together — and
+    // the credentials, which must survive: a wipe empties the *data*, not the
+    // graph. Capture them, wipe, put them back, so the caller's token still
+    // works and no second claim can take the object over.
+    const owner = await this.ctx.storage.get<string>(OWNER_KEY);
+    const tokens = await this.ctx.storage.list<string>({ prefix: TOKEN_PREFIX });
+
     await this.ctx.storage.deleteAll();
-    // `deleteAll` drops the SQL tables too, including the audit ring; the next
-    // claim recreates them.
+
+    if (owner) await this.ctx.storage.put(OWNER_KEY, owner);
+    for (const [key, value] of tokens) await this.ctx.storage.put(key, value);
+
     this.#schemaReady = false;
     this.#foldedAt = 0;
+    await this.#ensureSchema();
     return json({ id: this.#name, wiped: true });
   }
 
@@ -529,11 +587,13 @@ export class Graph extends DurableObject<Env> {
 
   async #txBegin(request: Request, principal: Principal): Promise<Response> {
     const body = (await request.json().catch(() => null)) as {
+      statement?: unknown;
       cypher?: unknown;
       params?: unknown;
       maxExecutionMs?: unknown;
       accessMode?: unknown;
     } | null;
+    const statement = typeof body?.statement === "string" ? body.statement : body?.cypher;
 
     this.#sweepTransactions();
     if (this.#txs.size >= TX_MAX_OPEN) {
@@ -551,10 +611,18 @@ export class Graph extends DurableObject<Env> {
       typeof body?.maxExecutionMs === "number" ? body.maxExecutionMs : undefined,
     );
 
-    const db = await this.#engine();
-    let wasmId: number;
+    const engine = await this.#openEngine();
+    if (!engine.descriptor.transactions) {
+      return fail(
+        501,
+        Codes.txUnsupported,
+        `the ${engine.descriptor.kind} engine cannot hold a transaction open across requests; ` +
+          `send one statement per request, or use a script`,
+      );
+    }
+    let engineTx: string;
     try {
-      wasmId = db.tx_begin(mode === "read");
+      engineTx = engine.txBegin(mode === "read", budget.maxExecutionMs);
     } catch (error) {
       return fail(500, Codes.internal, String((error as Error)?.message ?? error));
     }
@@ -562,7 +630,7 @@ export class Graph extends DurableObject<Env> {
     this.#txSeq += 1;
     const entry: TxEntry = {
       id: txId(this.#txSeq),
-      wasmId,
+      engineTx,
       mode,
       created_at: Date.now(),
       last_used: Date.now(),
@@ -574,19 +642,19 @@ export class Graph extends DurableObject<Env> {
     // A begin may carry the transaction's first statement (ADR-0237). A
     // statement that fails rolls the fresh transaction back rather than
     // leaking a pin.
-    if (typeof body?.cypher === "string" && body.cypher.trim() !== "") {
-      const envelope = this.#txExecute(entry, body.cypher, body.params);
-      if (envelope.error) {
-        db.tx_rollback(wasmId);
+    if (typeof statement === "string" && statement.trim() !== "") {
+      const result = this.#txExecute(entry, statement, body?.params);
+      if (result.error) {
+        engine.txRollback(engineTx);
         this.#txs.delete(entry.id);
-        await this.#audit(principal, mode, body.cypher, body.params, 0, 0, envelope.errorCode ?? null);
+        await this.#audit(principal, mode, statement, body?.params, 0, 0, result.error.code);
         // The transaction is gone: a failing begin statement rolls the fresh
         // transaction back rather than leaking its pin, so the error carries no
         // transaction block a client could try to use.
-        return json(this.#errorEnvelope(envelope), 400);
+        return json(this.#errorEnvelope(result), 400);
       }
-      await this.#audit(principal, mode, body.cypher, body.params, envelope.rows?.length ?? 0, envelope.elapsed_ms ?? 0, null);
-      return json({ data: this.#v2Data(envelope), transaction: this.#txBlock(entry) }, 201);
+      await this.#audit(principal, mode, statement, body?.params, result.rows.length, result.elapsed_ms ?? 0, null);
+      return json({ data: this.#v2Data(result), transaction: this.#txBlock(entry) }, 201);
     }
 
     return json({ transaction: this.#txBlock(entry) }, 201);
@@ -598,10 +666,12 @@ export class Graph extends DurableObject<Env> {
     if (!entry) return fail(404, Codes.txNotFound, `no open transaction ${id}`);
 
     const body = (await request.json().catch(() => null)) as {
+      statement?: unknown;
       cypher?: unknown;
       params?: unknown;
       maxExecutionMs?: unknown;
     } | null;
+    const statement = typeof body?.statement === "string" ? body.statement : body?.cypher;
 
     if (entry.failed) {
       return fail(400, Codes.txFailed, `transaction ${id} has failed; roll it back`);
@@ -609,7 +679,7 @@ export class Graph extends DurableObject<Env> {
 
     // An empty body is the keep-alive probe: it touches the lease and runs
     // nothing, exactly as the native surface's tx routes do.
-    if (!body || typeof body.cypher !== "string" || body.cypher.trim() === "") {
+    if (!body || typeof statement !== "string" || statement.trim() === "") {
       entry.last_used = Date.now();
       return json({ transaction: this.#txBlock(entry) });
     }
@@ -621,16 +691,16 @@ export class Graph extends DurableObject<Env> {
     );
     entry.max_execution_ms = budget.maxExecutionMs;
 
-    const envelope = this.#txExecute(entry, body.cypher, body.params);
-    await this.#audit(principal, entry.mode, body.cypher, body.params, envelope.rows?.length ?? 0, envelope.elapsed_ms ?? 0, envelope.errorCode ?? (envelope.error ? Codes.txFailed : null));
+    const result = this.#txExecute(entry, statement, body.params);
+    await this.#audit(principal, entry.mode, statement, body.params, result.rows.length, result.elapsed_ms ?? 0, result.error?.code ?? null);
 
-    if (envelope.error) {
+    if (result.error) {
       // The engine refuses every later statement on a failed transaction until
       // it is rolled back; record that so commit answers honestly.
       entry.failed = true;
-      return json({ ...this.#errorEnvelope(envelope), transaction: this.#txBlock(entry) }, 400);
+      return json({ ...this.#errorEnvelope(result), transaction: this.#txBlock(entry) }, 400);
     }
-    return json({ data: this.#v2Data(envelope), transaction: this.#txBlock(entry) });
+    return json({ data: this.#v2Data(result), transaction: this.#txBlock(entry) });
   }
 
   async #txCommit(id: string, request: Request, principal: Principal): Promise<Response> {
@@ -643,37 +713,38 @@ export class Graph extends DurableObject<Env> {
     }
 
     const body = (await request.json().catch(() => null)) as {
+      statement?: unknown;
       cypher?: unknown;
       params?: unknown;
       maxExecutionMs?: unknown;
     } | null;
+    const statement = typeof body?.statement === "string" ? body.statement : body?.cypher;
 
-    const db = await this.#engine();
-    if (body && typeof body.cypher === "string" && body.cypher.trim() !== "") {
+    const engine = await this.#openEngine();
+    if (body && typeof statement === "string" && statement.trim() !== "") {
       const budget = effectiveCaps(
         this.#caps,
         principal.kind === "data" ? principal.token : undefined,
         typeof body.maxExecutionMs === "number" ? body.maxExecutionMs : undefined,
       );
       entry.max_execution_ms = budget.maxExecutionMs;
-      const envelope = this.#txExecute(entry, body.cypher, body.params);
-      if (envelope.error) {
+      const result = this.#txExecute(entry, statement, body.params);
+      if (result.error) {
         this.#closeTransaction(entry);
-        await this.#audit(principal, entry.mode, body.cypher, body.params, 0, envelope.elapsed_ms ?? 0, envelope.errorCode ?? null);
-        return json(this.#errorEnvelope(envelope), 400);
+        await this.#audit(principal, entry.mode, statement, body.params, 0, result.elapsed_ms ?? 0, result.error.code);
+        return json(this.#errorEnvelope(result), 400);
       }
-      await this.#audit(principal, entry.mode, body.cypher, body.params, envelope.rows?.length ?? 0, envelope.elapsed_ms ?? 0, null);
-      const committed = db.tx_commit(entry.wasmId);
+      await this.#audit(principal, entry.mode, statement, body.params, result.rows.length, result.elapsed_ms ?? 0, null);
+      const committed = engine.txCommit(entry.engineTx);
       this.#txs.delete(id);
-      const result = parseEnvelope(committed);
-      if (result.error) return json(this.#errorEnvelope(result), 400);
-      return json({ data: this.#v2Data(envelope), bookmark: (result as { bookmark?: string }).bookmark ?? null });
+      if (committed.error) return json(this.#errorEnvelope(committed), 400);
+      return json({ data: this.#v2Data(result), bookmark: committed.bookmark ?? null });
     }
 
-    const committed = parseEnvelope(db.tx_commit(entry.wasmId));
+    const committed = engine.txCommit(entry.engineTx);
     this.#txs.delete(id);
     if (committed.error) return json(this.#errorEnvelope(committed), 400);
-    return json({ bookmark: (committed as { bookmark?: string }).bookmark ?? null });
+    return json({ bookmark: committed.bookmark ?? null });
   }
 
   async #txRollback(id: string): Promise<Response> {
@@ -684,31 +755,23 @@ export class Graph extends DurableObject<Env> {
     return json({ id, rolled_back: true }, 202);
   }
 
-  #txExecute(
-    entry: TxEntry,
-    statement: string,
-    params: unknown,
-  ): WireEnvelope {
-    const db = this.#db;
-    if (!db) throw new Error("durelate: transaction without an engine");
-    db.txSetStatementTimeout(entry.wasmId, entry.max_execution_ms);
-    const text = db.tx_execute(
-      entry.wasmId,
+  #txExecute(entry: TxEntry, statement: string, params: unknown): EngineResult {
+    const engine = this.#engine;
+    if (!engine) throw new Error("durelate: transaction without an engine");
+    const result = engine.txQuery(
+      entry.engineTx,
       statement,
       params && typeof params === "object" ? JSON.stringify(params) : null,
     );
     entry.last_used = Date.now();
-    return parseEnvelope(text);
+    return result;
   }
 
   #closeTransaction(entry: TxEntry): void {
-    const db = this.#db;
     this.#txs.delete(entry.id);
-    if (db) db.tx_rollback(entry.wasmId);
+    this.#engine?.txRollback(entry.engineTx);
   }
 
-  /** Expire idle transactions. There is no background reaper: every tx route
-   *  sweeps, and so does the alarm. */
   #sweepTransactions(): void {
     const cutoff = Date.now() - this.#idleMs;
     for (const entry of [...this.#txs.values()]) {
@@ -726,26 +789,24 @@ export class Graph extends DurableObject<Env> {
     return { id: entry.id, expires };
   }
 
-  #v2Data(envelope: WireEnvelope): { fields: string[]; values: unknown[][] } {
-    const fields = envelope.columns ?? [];
+  #v2Data(result: EngineResult): { fields: string[]; values: unknown[][] } {
+    const fields = result.columns;
     return {
       fields,
-      values: (envelope.rows ?? []).map((row) => fields.map((field) => row[field] ?? null)),
+      values: result.rows.map((row) => fields.map((column) => row[column] ?? null)),
     };
   }
 
-  #errorEnvelope(envelope: WireEnvelope): { errors: Array<{ code: string; message: string }> } {
+  #errorEnvelope(result: EngineResult): { errors: Array<{ code: string; message: string }> } {
     return {
       errors: [
         {
-          code: envelope.errorCode ?? Codes.internal,
-          message: envelope.error ?? "statement failed",
+          code: result.error?.code ?? Codes.internal,
+          message: result.error?.message ?? "statement failed",
         },
       ],
     };
   }
-
-  // --- authentication ------------------------------------------------------
 
   async #authenticate(request: Request): Promise<Auth> {
     const header = request.headers.get("authorization") ?? "";
@@ -844,48 +905,43 @@ export class Graph extends DurableObject<Env> {
 
   // --- engine lifecycle ----------------------------------------------------
 
-  async #engine(): Promise<RelateDb> {
-    if (!this.#db) {
-      this.#db = await openGraph(this.ctx.storage as never, this.#name);
-      this.#foldedAt = this.#storeBytes();
-    }
-    return this.#db;
+  /**
+   * Open the graph's engine, once.
+   *
+   * The kind is read from the object's own storage, not from D1: a graph must
+   * still answer a statement when the registry is unreachable.
+   */
+  async #openEngine(): Promise<GraphEngine> {
+    if (this.#engine) return this.#engine;
+    const engine = await openEngine(await this.#kind(), this.ctx.storage as never, this.#name);
+    this.#engine = engine;
+    this.#foldedAt = engine.storageBytes();
+    return engine;
+  }
+
+  async #kind(): Promise<EngineKind> {
+    if (this.#engineKind) return this.#engineKind;
+    const recorded = await this.ctx.storage.get<EngineKind>(ENGINE_KEY);
+    this.#engineKind = isEngineKind(recorded) ? recorded : DEFAULT_ENGINE;
+    return this.#engineKind;
   }
 
   /**
-   * Bytes the store actually uses — slots the catalog names.
-   *
-   * `SUM(relate_files.len)` would be a lie: a freed slot keeps its bytes until
-   * reclaimed, so a store that just folded a 270 KB WAL can report *more*
-   * allocated bytes than before the fold.
+   * Fold when the store has grown past the budget. Cheap and idempotent: an
+   * engine that defers nothing (SQLite) answers immediately.
    */
-  #storeBytes(): number {
-    const live = liveSlots(this.ctx.storage.sql, this.#name);
-    if (live.size === 0) return 0;
-    const rows = this.ctx.storage.sql
-      .exec(`SELECT id, len FROM relate_files`)
-      .toArray() as Array<{ id: number; len: number }>;
-    let bytes = 0;
-    for (const row of rows) if (live.has(Number(row.id))) bytes += Number(row.len);
-    return bytes;
-  }
-
-  /** Fold when the store has grown past the budget. Cheap and idempotent:
-   *  `checkpoint_if_pending` writes nothing when nothing is pending. */
-  async #maybeFold(db: RelateDb): Promise<void> {
-    const bytes = this.#storeBytes();
+  async #maybeFold(engine: GraphEngine): Promise<void> {
+    const bytes = engine.storageBytes();
     if (bytes - this.#foldedAt >= CHECKPOINT_GROWTH_BYTES) {
-      this.#fold(db);
+      this.#fold(engine);
       return;
     }
     if (bytes > this.#foldedAt) await this.#armFold();
   }
 
-  /** Fold the WAL, then reclaim the slots the fold freed. */
-  #fold(db: RelateDb): void {
-    db.checkpoint();
-    reclaim(this.ctx.storage.sql, this.#name);
-    this.#foldedAt = this.#storeBytes();
+  #fold(engine: GraphEngine): void {
+    engine.checkpoint();
+    this.#foldedAt = engine.storageBytes();
   }
 
   /** Ask for a fold after the interval, unless one is already scheduled. */
@@ -903,11 +959,12 @@ export class Graph extends DurableObject<Env> {
   async alarm(): Promise<void> {
     await this.#serialize(async () => {
       this.#sweepTransactions();
-      if (!this.#db) return;
-      if (this.#storeBytes() > this.#foldedAt) {
-        this.#fold(this.#db);
+      const engine = this.#engine;
+      if (!engine) return;
+      if (engine.storageBytes() > this.#foldedAt) {
+        this.#fold(engine);
       }
-      if (this.#storeBytes() > this.#foldedAt) await this.#armFold();
+      if (engine.storageBytes() > this.#foldedAt) await this.#armFold();
     });
   }
 

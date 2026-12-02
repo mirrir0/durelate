@@ -27,7 +27,8 @@ export const SCHEMA = [
      name TEXT,
      status TEXT NOT NULL,
      created_at INTEGER NOT NULL,
-     token_hash TEXT NOT NULL
+     token_hash TEXT NOT NULL,
+     engine TEXT NOT NULL DEFAULT 'relate'
    )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS graphs_by_name ON graphs (tenant_id, name)`,
   `CREATE INDEX IF NOT EXISTS graphs_by_tenant ON graphs (tenant_id, created_at DESC)`,
@@ -40,7 +41,8 @@ export const SCHEMA = [
      bytes INTEGER NOT NULL,
      chunks INTEGER NOT NULL,
      sha256 TEXT NOT NULL,
-     r2_key TEXT
+     r2_key TEXT,
+     format TEXT
    )`,
   `CREATE INDEX IF NOT EXISTS snapshots_by_graph ON snapshots (graph, created_at DESC)`,
   `CREATE TABLE IF NOT EXISTS snapshot_chunks (
@@ -79,6 +81,8 @@ export interface GraphRow {
   status: GraphStatus;
   created_at: number;
   token_hash: string;
+  /** Which engine the graph was created with; `relate` for anything older. */
+  engine: string;
 }
 
 export async function ensureSchema(db: D1Database): Promise<void> {
@@ -100,6 +104,20 @@ export async function ensureSchema(db: D1Database): Promise<void> {
           `v1 is a fresh deploy — destroy the old stack and deploy again`,
       );
     }
+  }
+
+  // Additive migrations: a v1 database gains the engine column in place, so a
+  // running deployment is not a fresh deploy every time the host learns a new
+  // engine. `DEFAULT 'relate'` is what makes the existing rows correct.
+  if (!present.has("engine")) {
+    await db
+      .prepare(`ALTER TABLE graphs ADD COLUMN engine TEXT NOT NULL DEFAULT 'relate'`)
+      .run();
+  }
+  const snapshotColumns = await db.prepare(`PRAGMA table_info(snapshots)`).all<{ name: string }>();
+  const snapshotPresent = new Set((snapshotColumns.results ?? []).map((column) => column.name));
+  if (!snapshotPresent.has("format")) {
+    await db.prepare(`ALTER TABLE snapshots ADD COLUMN format TEXT`).run();
   }
 }
 
@@ -152,7 +170,7 @@ export async function deleteTenant(db: D1Database, id: string): Promise<boolean>
 
 export async function insertGraphPending(
   db: D1Database,
-  graph: { id: string; tenantId: string; name?: string; tokenHash: string },
+  graph: { id: string; tenantId: string; name?: string; tokenHash: string; engine?: string },
 ): Promise<GraphRow> {
   const row: GraphRow = {
     id: graph.id,
@@ -161,13 +179,14 @@ export async function insertGraphPending(
     status: "pending",
     created_at: Date.now(),
     token_hash: graph.tokenHash,
+    engine: graph.engine ?? "relate",
   };
   await db
     .prepare(
-      `INSERT INTO graphs (id, tenant_id, name, status, created_at, token_hash)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO graphs (id, tenant_id, name, status, created_at, token_hash, engine)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     )
-    .bind(row.id, row.tenant_id, row.name, row.status, row.created_at, row.token_hash)
+    .bind(row.id, row.tenant_id, row.name, row.status, row.created_at, row.token_hash, row.engine)
     .run();
   return row;
 }
@@ -201,14 +220,14 @@ export async function listGraphs(
   db: D1Database,
   tenantId: string,
   limit = 100,
-): Promise<Array<{ id: string; name: string | null; status: GraphStatus; created_at: number }>> {
+): Promise<Array<{ id: string; name: string | null; status: GraphStatus; created_at: number; engine: string }>> {
   const { results } = await db
     .prepare(
-      `SELECT id, name, status, created_at FROM graphs
+      `SELECT id, name, status, created_at, engine FROM graphs
         WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?`,
     )
     .bind(tenantId, limit)
-    .all<{ id: string; name: string | null; status: GraphStatus; created_at: number }>();
+    .all<{ id: string; name: string | null; status: GraphStatus; created_at: number; engine: string }>();
   return results ?? [];
 }
 

@@ -20,6 +20,7 @@
  */
 
 import { capsFromEnv, bodyViolation, requestedExecutionMs } from "./caps.ts";
+import { DEFAULT_ENGINE, isEngineKind } from "./engines/types.ts";
 import type { Env } from "./env.ts";
 import {
   isGraphId,
@@ -210,6 +211,13 @@ async function route(
       case "import":
         if (method !== "POST") return fail(405, Codes.methodNotAllowed, "method not allowed");
         return importGraph(request, env, row);
+
+      case "wipe":
+        // Empty the store, keep the identity: the id, the tokens and the
+        // snapshot archive all survive, so a wipe is reversible from a
+        // pre-delete image the same way a destroy is.
+        if (method !== "POST") return fail(405, Codes.methodNotAllowed, "method not allowed");
+        return wipeGraph(request, env, row);
 
       case "tokens": {
         if (segments.length === 3) {
@@ -431,11 +439,18 @@ async function createGraph(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  const body = (await request.json().catch(() => ({}))) as { name?: unknown };
+  const body = (await request.json().catch(() => ({}))) as { name?: unknown; engine?: unknown };
   const name = body.name === undefined || body.name === null ? null : String(body.name);
   if (name !== null && !isGraphName(name)) {
     return fail(400, Codes.invalidRequest, "name must match [a-z0-9][a-z0-9_-]{1,62}");
   }
+  // The engine decides the store's format and the dialect the graph speaks, so
+  // it is fixed at creation. `relate` is the default: it is what every graph
+  // created before the host had a second engine already is.
+  if (body.engine !== undefined && !isEngineKind(body.engine)) {
+    return fail(400, Codes.invalidRequest, "engine must be one of relate, sqlite");
+  }
+  const engine = (body.engine as string | undefined) ?? DEFAULT_ENGINE;
 
   const id = newGraphId();
   const token = newOwnerToken();
@@ -450,6 +465,7 @@ async function createGraph(request: Request, env: Env): Promise<Response> {
       tenantId: auth.tenant.id,
       ...(name !== null ? { name } : {}),
       tokenHash,
+      engine,
     });
   } catch (error) {
     const message = String((error as Error)?.message ?? error);
@@ -466,7 +482,7 @@ async function createGraph(request: Request, env: Env): Promise<Response> {
   const claimed = await forward(env, id, "/init", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ tokenHash }),
+    body: JSON.stringify({ tokenHash, engine }),
   });
   if (!claimed.ok) {
     await deleteGraph(env.DB, id);
@@ -487,6 +503,7 @@ async function createGraph(request: Request, env: Env): Promise<Response> {
     {
       id,
       name,
+      engine,
       token,
       url: new URL(`/graphs/${id}`, request.url).toString(),
       note: "the token is shown once; store it now",
@@ -506,6 +523,7 @@ async function list(request: Request, env: Env, url: URL): Promise<Response> {
         tenant_id: graph.tenant_id,
         name: graph.name,
         status: graph.status,
+        engine: graph.engine,
         created_at: graph.created_at,
       })),
     });
@@ -566,8 +584,14 @@ async function adoptGraph(request: Request, env: Env): Promise<Response> {
   if (!claimed.ok) {
     return fail(409, Codes.conflict, "the object is claimed by a different token");
   }
+  const claim = (await claimed.json().catch(() => ({}))) as { engine?: unknown };
   if (!(await getGraph(env.DB, id))) {
-    await insertGraphPending(env.DB, { id, tenantId, tokenHash });
+    await insertGraphPending(env.DB, {
+      id,
+      tenantId,
+      tokenHash,
+      ...(typeof claim.engine === "string" ? { engine: claim.engine } : {}),
+    });
     await markGraphReady(env.DB, id);
   }
   await recordEvent(env.DB, { tenantId, graph: id, kind: "graph.adopted" });
@@ -586,7 +610,14 @@ async function destroyGraph(request: Request, env: Env, row: GraphRow): Promise<
     const bytes = new Uint8Array(await exported.arrayBuffer());
     const record = await saveSnapshot(
       env,
-      { graph: row.id, tenantId: row.tenant_id, kind: "pre-delete" },
+      {
+        graph: row.id,
+        tenantId: row.tenant_id,
+        kind: "pre-delete",
+        ...(exported.headers.get("x-durelate-format")
+          ? { format: exported.headers.get("x-durelate-format") as string }
+          : {}),
+      },
       bytes,
     );
     preImage = record.id;
@@ -633,6 +664,44 @@ async function forwardStatement(
   });
 }
 
+async function wipeGraph(request: Request, env: Env, row: GraphRow): Promise<Response> {
+  const verified = await verifyOwner(env, row.id, request);
+  if (verified) return verified;
+
+  const exported = await forward(env, row.id, "/export", { headers: authHeader(request) });
+  let preImage: string | null = null;
+  if (exported.ok) {
+    const bytes = new Uint8Array(await exported.arrayBuffer());
+    const record = await saveSnapshot(
+      env,
+      {
+        graph: row.id,
+        tenantId: row.tenant_id,
+        kind: "pre-delete",
+        ...(exported.headers.get("x-durelate-format")
+          ? { format: exported.headers.get("x-durelate-format") as string }
+          : {}),
+      },
+      bytes,
+    );
+    preImage = record.id;
+    await prunePreImages(env, row.id);
+  }
+
+  const wiped = await forward(env, row.id, "/wipe", {
+    method: "POST",
+    headers: authHeader(request),
+  });
+  if (!wiped.ok) return wiped;
+  await recordEvent(env.DB, {
+    tenantId: row.tenant_id,
+    graph: row.id,
+    kind: "graph.wiped",
+    detail: { preImage },
+  });
+  return json({ id: row.id, wiped: true, preImage });
+}
+
 async function exportGraph(request: Request, env: Env, row: GraphRow): Promise<Response> {
   const exported = await forward(env, row.id, "/export", { headers: authHeader(request) });
   if (!exported.ok) return exported;
@@ -640,7 +709,14 @@ async function exportGraph(request: Request, env: Env, row: GraphRow): Promise<R
   const bytes = new Uint8Array(await exported.arrayBuffer());
   const record = await saveSnapshot(
     env,
-    { graph: row.id, tenantId: row.tenant_id, kind: "manual" },
+    {
+      graph: row.id,
+      tenantId: row.tenant_id,
+      kind: "manual",
+      ...(exported.headers.get("x-durelate-format")
+        ? { format: exported.headers.get("x-durelate-format") as string }
+        : {}),
+    },
     bytes,
   );
   await recordEvent(env.DB, {
@@ -675,7 +751,14 @@ async function importGraph(request: Request, env: Env, row: GraphRow): Promise<R
     const bytes = new Uint8Array(await current.arrayBuffer());
     const record = await saveSnapshot(
       env,
-      { graph: row.id, tenantId: row.tenant_id, kind: "pre-import" },
+      {
+        graph: row.id,
+        tenantId: row.tenant_id,
+        kind: "pre-import",
+        ...(current.headers.get("x-durelate-format")
+          ? { format: current.headers.get("x-durelate-format") as string }
+          : {}),
+      },
       bytes,
     );
     preImage = record.id;
@@ -776,6 +859,7 @@ async function handleV2(
     ...(parsed.parameters !== undefined ? { params: parsed.parameters } : {}),
     ...(maxExecutionMs !== undefined ? { maxExecutionMs } : {}),
     ...(parsed.accessMode !== undefined ? { accessMode: parsed.accessMode } : {}),
+    ...(parsed.dialect !== undefined ? { dialect: parsed.dialect } : {}),
   };
 
   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
