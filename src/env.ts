@@ -1,5 +1,7 @@
 import type { Graph } from "./graph-do.ts";
 
+type Namespace = DurableObjectNamespace<Graph>;
+
 /**
  * The Worker's bindings. Kept hand-written rather than inferred from the Stack
  * so the runtime files do not import `alchemy.run.ts` (which would pull the
@@ -10,8 +12,18 @@ export interface Env {
   DB: D1Database;
   /** R2: the bulk mirror for snapshot bodies. */
   SNAPSHOTS: R2Bucket;
-  /** The Durable Object namespace; one object per graph. */
-  GRAPH: DurableObjectNamespace<Graph>;
+  /**
+   * One namespace per engine family, each hosted by that engine's Worker.
+   *
+   * `GRAPH` is the single-Worker shape used by `wrangler dev` and the test
+   * suite, where every engine is registered in one script. Production binds
+   * `GRAPH_RELATE`, `GRAPH_PGLITE`, … across scripts instead.
+   */
+  GRAPH?: Namespace;
+  GRAPH_RELATE?: Namespace;
+  GRAPH_PGLITE?: Namespace;
+  GRAPH_SQLITE?: Namespace;
+  GRAPH_DUCKDB?: Namespace;
   /**
    * Enables the operator routes: `POST /tenants`, `GET /tenants`,
    * `GET /graphs` (every tenant's graphs), and `POST /graphs/:id/prune`.

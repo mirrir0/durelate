@@ -75,6 +75,29 @@ own tables and needs no second engine.
 - **A pre-image before anything destructive.** Import, wipe and destroy archive
   first, so all three are reversible until the image is purged.
 
+## One Worker per engine family
+
+The engines do not share a script. `alchemy.run.ts` deploys `durelate-relate`,
+`durelate-pglite`, `durelate-sqlite` (and `durelate-duckdb` when it lands), each
+hosting a `Graph` Durable Object and registering exactly one engine; the control
+plane binds each `Graph` class **across scripts** and routes by the graph's
+engine, which it caches per isolate because it never changes.
+
+The reason is the wasm. Relate is 3.1 MB gzipped, PGlite 9.5 MB of assets,
+DuckDB 9.3 MB of module — and a Worker script is measured as one bundle, so
+co-hosting them makes every engine pay for every other engine's download and
+cold start, and DuckDB does not fit beside them at all.
+
+`src/workers/all.ts` registers every engine in one script. That is what
+`wrangler dev` and the test suite run: same code, same routing, one namespace
+instead of four, so local development does not need five bindings. The control
+plane falls back to `GRAPH` when the per-engine bindings are absent.
+
+One trap worth knowing, because it silently defeats the split: a **re-export is
+a runtime import**. `src/engines/index.ts` must not `export * from "./pglite.ts"`
+— doing so pulls every engine's wasm into every Worker's bundle while the code
+still looks modular. Workers import the engine they host, directly.
+
 ## Adding an engine
 
 1. Implement `GraphEngine` in `src/engines/<kind>.ts`, with a `descriptor`.

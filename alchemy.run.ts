@@ -23,57 +23,88 @@ const fromEnv = (binding: string): Record<string, string> => {
   return value ? { [binding]: value } : {};
 };
 
+/** Caps, shared by every Worker: the object reads them, not the control plane. */
+const caps = {
+  ...fromEnv("MAX_ROWS"),
+  ...fromEnv("MAX_ENVELOPE_BYTES"),
+  ...fromEnv("MAX_BODY_BYTES"),
+  ...fromEnv("MAX_EXECUTION_MS"),
+  ...fromEnv("MAX_IMPORT_BYTES"),
+  ...fromEnv("TX_IDLE_MS"),
+};
+
+/**
+ * One Worker per engine family.
+ *
+ * The wasm is the reason: Relate's bundle, PGlite's 40 MB cluster image and
+ * DuckDB's 41 MB module cannot share a script without one engine paying for
+ * another's cold start, and DuckDB would not fit at all. Each of these hosts a
+ * `Graph` Durable Object and registers exactly one engine; the control plane
+ * binds to each `Graph` class across scripts.
+ */
+const engineWorker = (
+  name: string,
+  main: string,
+  rules: Array<{ type: "CompiledWasm" | "Data" | "Text"; globs: string[] }>,
+) =>
+  Cloudflare.Worker(name, {
+    main,
+    compatibility: { date: "2026-11-02" },
+    rules,
+    env: { GRAPH: Cloudflare.DurableObject("Graph"), ...caps },
+  });
+
 export default Alchemy.Stack(
   "Durelate",
   {
     providers: Cloudflare.providers(),
-    state: process.env.DURELATE_STATE === "local" ? Alchemy.localState() : Cloudflare.state(),
+    // A state store of our own rather than the account's shared
+    // `alchemy-state-store`: the stack's deployment state should not be hostage
+    // to another stack's store, and this one is bootstrapped on first deploy.
+    state:
+      process.env.DURELATE_STATE === "local"
+        ? Alchemy.localState()
+        : Cloudflare.state({ workerName: "durelate-state-store" }),
   },
   Effect.gen(function* () {
     const bucket = yield* Cloudflare.R2.Bucket("Bucket");
     const registry = yield* Cloudflare.D1.Database("Registry");
-    const graph = Cloudflare.DurableObject("Graph");
+
+    // Globs are relative to the entry's directory, and the assets live one
+    // level up (`src/relate-wasm`, `src/pglite-wasm`), hence the `../` forms.
+    const relate = yield* engineWorker("Relate", "./src/workers/relate.ts", [
+      { type: "CompiledWasm", globs: [`${process.cwd()}/src/**/*.wasm`] },
+    ]);
+
+    const pglite = yield* engineWorker("Pglite", "./src/workers/pglite.ts", [
+      { type: "CompiledWasm", globs: [`${process.cwd()}/src/**/*.wasm`] },
+      { type: "Data", globs: [`${process.cwd()}/src/**/*.data`] },
+    ]);
+
+    const sqlite = yield* engineWorker("Sqlite", "./src/workers/sqlite.ts", []);
 
     const api = yield* Cloudflare.Worker("Api", {
       main: "./src/worker.ts",
       compatibility: { date: "2026-11-02" },
-      // The engine assets are binary: PGlite's wasm, its filesystem bundle and
-      // the blank cluster. They ship as their own modules, exactly as the
-      // wrangler `rules` declare them for `dev`.
-      rules: [
-        { type: "CompiledWasm", globs: ["**/*.wasm"] },
-        { type: "Data", globs: ["**/*.data"] },
-      ],
-      // PGlite's Emscripten glue resolves its default asset URLs against
-      // `import.meta.url` and sniffs for Node via `process.versions.node`.
-      // Neither exists in a Worker, and every asset is passed explicitly, so
-      // both are defined away — the treatment the PGlite docs prescribe.
-      build: {
-        input: {
-          transform: {
-            define: {
-              "process.versions.node": "undefined",
-              "import.meta.url": '"file:///pglite/index.js"',
-              "self.location.href": '"file:///pglite/index.js"',
-            },
-          },
-        },
-      },
       env: {
         DB: registry,
         SNAPSHOTS: bucket,
-        GRAPH: graph,
-        // Operator surface: `POST /tenants`, `GET /graphs`, prune. Unset
-        // disables it — which also means no tenant can be created, so a real
-        // deployment sets it.
+        // The operator surface: `POST /tenants`, `GET /graphs`, prune. Unset
+        // disables it — which also means no tenant can be created.
         ...fromEnv("ADMIN_TOKEN"),
-        // Caps. Each is a ceiling a data token may narrow, never widen.
-        ...fromEnv("MAX_ROWS"),
-        ...fromEnv("MAX_ENVELOPE_BYTES"),
-        ...fromEnv("MAX_BODY_BYTES"),
-        ...fromEnv("MAX_EXECUTION_MS"),
-        ...fromEnv("MAX_IMPORT_BYTES"),
-        ...fromEnv("TX_IDLE_MS"),
+        // Routing: one namespace per engine family, each hosted elsewhere.
+        GRAPH_RELATE: Cloudflare.DurableObject("GraphRelate", {
+          className: "Graph",
+          scriptName: relate.workerName,
+        }),
+        GRAPH_PGLITE: Cloudflare.DurableObject("GraphPglite", {
+          className: "Graph",
+          scriptName: pglite.workerName,
+        }),
+        GRAPH_SQLITE: Cloudflare.DurableObject("GraphSqlite", {
+          className: "Graph",
+          scriptName: sqlite.workerName,
+        }),
       },
     });
 
@@ -81,7 +112,11 @@ export default Alchemy.Stack(
       url: api.url,
       bucketName: bucket.bucketName,
       databaseId: registry.databaseId,
-      graphClass: graph.className,
+      engines: {
+        relate: relate.workerName,
+        pglite: pglite.workerName,
+        sqlite: sqlite.workerName,
+      },
     };
   }),
 );

@@ -22,6 +22,7 @@
 import { capsFromEnv, bodyViolation, requestedExecutionMs } from "./caps.ts";
 import { DEFAULT_ENGINE, isEngineKind } from "./engines/types.ts";
 import type { Env } from "./env.ts";
+import type { Graph } from "./graph-do.ts";
 import {
   isGraphId,
   isGraphName,
@@ -74,11 +75,50 @@ export { Graph } from "./graph-do.ts";
 /** One schema check per isolate, not one per request. */
 let schema: Promise<void> | undefined;
 
-const stub = (env: Env, id: string) => env.GRAPH.get(env.GRAPH.idFromName(id));
+/**
+ * Which namespace hosts a graph.
+ *
+ * Production runs one Worker per engine family and binds each one's `Graph`
+ * class across scripts; development registers every engine in one script and
+ * binds `GRAPH`. Falling back to `GRAPH` is what lets the same routing code run
+ * in both shapes.
+ */
+const namespace = (env: Env, engine: string): DurableObjectNamespace<Graph> => {
+  const bound =
+    engine === "pglite"
+      ? env.GRAPH_PGLITE
+      : engine === "sqlite"
+        ? env.GRAPH_SQLITE
+        : engine === "duckdb"
+          ? env.GRAPH_DUCKDB
+          : env.GRAPH_RELATE;
+  const chosen = bound ?? env.GRAPH;
+  if (!chosen) throw new Error(`durelate: no Durable Object namespace for the '${engine}' engine`);
+  return chosen;
+};
+
+/** A graph's engine, cached per isolate: it is fixed at creation. */
+const engines = new Map<string, string>();
+const ENGINE_CACHE_MS = 60_000;
+const engineCache = new Map<string, { engine: string; at: number }>();
+
+const engineOf = async (env: Env, id: string): Promise<string> => {
+  const cached = engineCache.get(id);
+  if (cached && Date.now() - cached.at < ENGINE_CACHE_MS) return cached.engine;
+  const row = await env.DB.prepare(`SELECT engine FROM graphs WHERE id = ?`)
+    .bind(id)
+    .first<{ engine: string }>();
+  const engine = row?.engine ?? "relate";
+  engineCache.set(id, { engine, at: Date.now() });
+  engines.set(id, engine);
+  return engine;
+};
 
 /** Forward to the object, keeping the caller's credential so the object decides. */
-const forward = (env: Env, id: string, path: string, init?: RequestInit) =>
-  stub(env, id).fetch(`https://graph.internal${path}`, init);
+const forward = async (env: Env, id: string, path: string, init?: RequestInit): Promise<Response> => {
+  const ns = namespace(env, await engineOf(env, id));
+  return await ns.get(ns.idFromName(id)).fetch(`https://graph.internal${path}`, init);
+};
 
 const authHeader = (request: Request): Record<string, string> => {
   const authorization = request.headers.get("authorization");

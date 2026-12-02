@@ -1,11 +1,11 @@
 {
   // Local development and the in-workerd test suite. Deployment is Alchemy's
-  // job (`alchemy.run.ts`); this file exists so `wrangler dev` and
-  // `@cloudflare/vitest-pool-workers` can run the same Worker and Durable
-  // Object with local D1/R2 emulation.
+  // job (`alchemy.run.ts`), which splits the host into one Worker per engine
+  // family; here every engine is registered in one script so `wrangler dev` and
+  // vitest can run the whole thing with a single Durable Object namespace.
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "durelate-local",
-  "main": "src/worker.ts",
+  "main": "src/workers/all.ts",
   "compatibility_date": "2026-11-02",
   // PGlite's Emscripten glue resolves its default asset URLs against
   // `import.meta.url` and sniffs for Node via `process.versions.node`. In a

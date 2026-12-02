@@ -6,7 +6,7 @@ and mirrored in R2.
 
 ```sh
 # the Worker's URL: `alchemy deploy` prints it, and it is in the stack output
-BASE=https://durelate-api-live-orchid-z7jqg2mycoguunle.mirri.workers.dev
+BASE=https://durelate-api-live-orchid-23bdkmfyy6dkvs4s.mirri.workers.dev
 
 # operator: a tenant, whose key is the credential that mints graphs
 curl -s -X POST $BASE/tenants -H "authorization: Bearer $ADMIN_TOKEN" \
@@ -28,19 +28,23 @@ curl -s -u "neo4j:ok_…" -H 'content-type: application/json' \
 ## Shape
 
 ```
-Worker (control plane)            Durable Object (one per graph)
-  POST /tenants       mint          Graph
-  POST /graphs        mint   ────►  engine: "relate" | "pglite" | "sqlite"
-  POST /db/:id/query/v2               • relate: Cypher, Relate's wasm build
-  POST /graphs/:id/query              • pglite: PostgreSQL 18, compiled to wasm
-  POST /graphs/:id/schema             • sqlite: the object's own storage
-  POST /graphs/:id/export             • tokens (owner + data, hashed)
-  POST /graphs/:id/import             • transactions (relate, pglite)
-  POST /graphs/:id/wipe               • audit ring (statements, never values)
-        │                             • checkpoint alarm
+durelate-api  (control plane)          one Worker per engine family
+  POST /tenants       mint                 durelate-relate   Graph DO + relate wasm
+  POST /graphs        mint   ──────────►   durelate-pglite   Graph DO + PostgreSQL
+  POST /db/:id/query/v2                    durelate-sqlite   Graph DO + object SQLite
+  POST /graphs/:id/schema
+  POST /graphs/:id/export                each hosts `Graph`; the control plane
+  POST /graphs/:id/import                binds that class across scripts and
+  POST /graphs/:id/wipe                  routes by the graph's engine
+        │
         ├─► D1   tenants, graph index, snapshots, control events
         └─► R2   snapshot mirror (bulk bytes)
 ```
+
+One Worker per engine is not tidiness: Relate's wasm, PGlite's 40 MB cluster
+image and DuckDB's 41 MB module cannot share a script without one engine paying
+for another's cold start — and DuckDB would not fit at all. The engine is chosen
+when a graph is created and decides which Worker hosts its object.
 
 The host is engine-agnostic: identity, credentials, caps, audit, snapshots and
 the wire are the same for every engine. An engine owns a dialect and the bytes
