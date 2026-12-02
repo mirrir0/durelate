@@ -1,0 +1,13 @@
+diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
+index 636486e..2a03ad4 100644
+--- a/lib/CMakeLists.txt
++++ b/lib/CMakeLists.txt
+@@ -296,7 +296,7 @@ if(EMSCRIPTEN)
+       -s MAXIMUM_MEMORY=4GB \
+       -s MODULARIZE=1 \
+       -s EXPORT_NAME='DuckDB' \
+-      -s EXPORTED_RUNTIME_METHODS='[\"ccall\", \"stackSave\", \"stackAlloc\", \"stackRestore\", \"createDyncallWrapper\", \"getTempRet0\", \"setTempRet0\"]' \
++      -s EXPORTED_RUNTIME_METHODS='[\"ccall\", \"stackSave\", \"stackAlloc\", \"stackRestore\", \"getTempRet0\", \"setTempRet0\"]' \
+       --js-library=${CMAKE_SOURCE_DIR}/js-stubs.js")
+ 
+ endif()

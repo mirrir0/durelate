@@ -1,0 +1,26 @@
+diff --git a/extension_config_wasm.cmake b/extension_config_wasm.cmake
+index 8856de1..56ec45d 100644
+--- a/extension_config_wasm.cmake
++++ b/extension_config_wasm.cmake
+@@ -1,14 +1,14 @@
+ ################################################################################
+ # DuckDB-Wasm extension base config
++#
++# durelate: trimmed. Upstream links parquet, icu, tpcds and tpch as well; each
++# is more wasm in a module that already competes with a Worker's script limit,
++# and parquet additionally pulls in thrift, whose TEnumIterator does not compile
++# against the libc++ that ships with emscripten 6. json (read_json and friends)
++# and autocomplete (keyword suggestions for the tokenizer) stay: they are cheap
++# and they do not fight the toolchain.
+ ################################################################################
+ #
+ 
+ duckdb_extension_load(json DONT_LINK)
+-duckdb_extension_load(parquet DONT_LINK)
+ duckdb_extension_load(autocomplete DONT_LINK)
+-
+-duckdb_extension_load(icu DONT_LINK)
+-duckdb_extension_load(tpcds DONT_LINK)
+-duckdb_extension_load(tpch DONT_LINK)
+-
+-#duckdb_extension_load(httpfs DONT_LINK)

@@ -1,0 +1,21 @@
+diff --git a/third_party/thrift/thrift/Thrift.h b/third_party/thrift/thrift/Thrift.h
+index e9315f78..0a9af6c3 100755
+--- a/third_party/thrift/thrift/Thrift.h
++++ b/third_party/thrift/thrift/Thrift.h
+@@ -70,6 +70,16 @@ public:
+     return (ii_ != n_);
+   }
+ 
++  // libc++ 21 stopped inferring `==` from `!=`: __tree's range insert compares
++  // the first and last iterator with `==` before copying, so a forward iterator
++  // that only defines `!=` no longer satisfies it. Thrift's bundled copy predates
++  // that, and the map it builds here is the only thing that notices.
++  bool operator==(const TEnumIterator& end) {
++    THRIFT_UNUSED_VARIABLE(end);
++    assert(end.n_ == -1);
++    return (ii_ == n_);
++  }
++
+   std::pair<int, const char*> operator*() const { return std::make_pair(enums_[ii_], names_[ii_]); }
+ 
+ private:
