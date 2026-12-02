@@ -1,14 +1,15 @@
 {
-  "contractVersion": 1,
+  "contractVersion": 2,
   "package": "@relate/relate-wasm",
   "version": "1.5.1",
   "relateCommit": "78e218e2228e38e202492aa106f29bfcd07b6637",
   "snippet": "snippets/relate-wasm-90cbd50804362176/js/opfs.js",
   "files": {
-    "relate.d.ts": "de50e0c0dc8f0dcf83d3d1ffe201ad27b28e9cff0f68a6af3ec95ef71c8679f8",
-    "relate.js": "1b481958ed20f0ae6784bf6cc40392a36333a880dc10317cb724df2006a1e069",
-    "relate_bg.wasm": "4f2e714e2e773812efebc64fd6836db5284d0ce132110131d3542991c344640a",
-    "relate_bg.wasm.d.ts": "294935350e3ad075975d0e2d7af51b42d78d2d8c0b228cd6c16c1519b5b565d4",
+    "relate.d.ts": "809a174f526efa87d05123dee487d679a7174e6db9fea99befb644d20ab92f38",
+    "relate.js": "b202ecf8c54ee18ca46e17db7899a9c3767501d8be2be75c8e5d8ae758e01b49",
+    "relate_bg.wasm": "a231adcfb0f2357b96947d11a4bb29667b6b0028254b1128edf09c788635d784",
+    "relate_bg.wasm.d.ts": "962cbfe8727b07fb95aa2b6f426bd88ddb91802c65c80e78330d417b8ca16644",
+    "snippets/relate-wasm-90cbd50804362176/inline0.js": "0b64e9296e108ded6482df9fd67387560ae2caaeaf9d7e205421db20788a5528",
     "snippets/relate-wasm-90cbd50804362176/js/opfs.js": "493a1c8d8a761ead191addd9701a2dd15276db250cda2323ad3659c1c9c7474e",
     "trap.d.ts": "56f56dea4c5ac3f1ccff9009af572c7691c96686f119d0eb03738c8645ce44d4",
     "trap.js": "b2f6ff97766abf4c40de821569d7c6bb3397d15ce63b371744d1ba67f76b9e45"

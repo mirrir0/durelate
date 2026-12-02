@@ -6,11 +6,16 @@
   "scripts": {
     "wasm:sync": "bash scripts/sync-wasm.sh",
     "wasm:verify": "node scripts/verify-wasm.mjs",
-    "typecheck": "tsc --noEmit && node scripts/verify-wasm.mjs",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json && node scripts/verify-wasm.mjs",
     "deploy": "alchemy deploy",
     "plan": "alchemy plan",
     "destroy": "alchemy destroy",
-    "social-graph": "node scripts/social-graph.mjs"
+    "social-graph": "node scripts/social-graph.mjs",
+    "dev": "wrangler dev --config wrangler.jsonc --port 8787",
+    "test": "bun run test:unit && bun run test:workerd && bun run test:blackbox",
+    "test:unit": "bun test test/unit",
+    "test:workerd": "vitest run --config vitest.config.ts",
+    "test:blackbox": "bun test test/blackbox"
   },
   "keywords": [],
   "author": "",
@@ -32,8 +37,11 @@
     "effect": "^4.1.7"
   },
   "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.10.2",
     "@cloudflare/workers-types": "^5.20261129.1",
+    "@types/bun": "^1.4.5",
     "typescript": "^7.0.2",
+    "vitest": "^4.1.12",
     "wrangler": "^4.169.1"
   }
 }

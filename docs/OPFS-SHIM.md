@@ -66,8 +66,9 @@ predicate is sufficient and far safer inside workerd.
 - **A catalog slot number is an index into the pool (`0..63` → `slot-00..63`),
   not a `relate_files.id`.** Resolving it through the physical path is the only
   correct mapping. Getting this wrong is not a subtle bug — see §6.
-- Graph names share the OPFS name grammar `[a-z0-9][a-z0-9_-]{1,62}`, because
-  the graph name *is* the store name.
+- A graph's **id** (`g_<ULID>`) is the store name, not its human name: ids are
+  immutable, names are a D1 column and can change. The id shares the OPFS name
+  grammar `[A-Za-z0-9_-]` (see `src/ids.ts`).
 
 ## 4. Why a freed slot keeps its bytes
 
@@ -80,26 +81,51 @@ freelist. It does **not** truncate the slot. Consequences:
 - Space is reclaimed only when someone truncates the orphans —
   `reclaim()` in `src/catalog.ts`, run after a fold.
 
-## 5. The engine patch
+## 5. The engine patches
 
-The bundle exposes `new`/`open`/`execute`/`executeScript`/`reset`. It does not
-expose a checkpoint, and on `wasm32` there is no background checkpoint thread
+The bundle exposes `new`/`open`/`execute`/`executeScript`/`reset`. Four things a
+host needs are missing, and each is a small, self-contained patch:
+
+**0001 — `checkpoint()`.** On `wasm32` there is no background checkpoint thread
 (`spawn_interval_worker` returns `Ok(None)`) while the automatic trigger needs
-64 MiB or 10 000 commits. A small graph would never fold.
+64 MiB or 10 000 commits, so a small graph would never fold. Six lines expose
+the engine's existing close shape, `Database::checkpoint_if_pending()`
+(ADR-0646). Idempotent; a read-only handle succeeds without writing.
 
-`patches/0001-relate-wasm-checkpoint.patch` adds six lines to
-`surfaces/relate-wasm/src/bindings.rs` exposing the engine's existing close
-shape, `Database::checkpoint_if_pending()` (ADR-0646):
+**0002 — the statement deadline on wasm.** `relate_core::deadline` arms a shared
+timer thread, which does not exist on wasm — `arm()` is a deliberate no-op
+there, so `Connection::set_statement_timeout` never fires. The patch installs a
+host clock (`relate::install_wasm_clock`, fed `performance.now()` by the wasm
+surface) and stores the deadline on the `CancelToken`, where `is_cancelled()`
+checks it at the cancellation points the executor already samples. The surface
+gains `set_statement_timeout(ms)`. Native behaviour is untouched.
 
-```rust
-pub fn checkpoint(&self) -> Result<(), JsError> {
-    self.db.checkpoint_if_pending().map_err(to_js_err)
-}
-```
+The clock choice is deliberate and still not enough: a Cloudflare Worker freezes
+time for the duration of a request, so **neither** `Date.now()` nor
+`performance.now()` advances inside a CPU-bound statement — the budget fires in
+`workerd` under test and in any host whose clock moves, and is inert on a
+deployed Worker. See the README's limits; the honest fix is an execution
+context the runtime can terminate.
 
-It is idempotent — a session with nothing pending writes nothing — and a
-read-only handle succeeds without writing. It is a candidate to upstream: the
-CLI has a close shape and the WASM surface did not.
+**0003 — the classified error envelope.** `relate_error::error_info` already
+single-sources the Neo4j code, the GQLSTATUS, the stage and the retryable bit
+(ADR-0502), and `client_message()` decides what a trust boundary may show. The
+wasm envelope carried only the message, so every consumer re-derived the code by
+substring. The patch adds `errorCode`, `errorGqlStatus`, `errorStage`,
+`errorRetryable`, and builds the message from `client_message` — internal-stage
+failures no longer leak a host path.
+
+**0004 — managed transactions.** `Connection::begin/commit/rollback` exist, and
+the native HTTP surface implements Query API v2's transaction registry on top of
+them. The wasm handle held exactly one connection and exposed no verbs. The
+patch keeps a map of transaction id → connection, and adds `tx_begin`,
+`tx_execute`, `txExecuteScript`, `tx_commit`, `tx_rollback`, `txOpen`,
+`txCloseAll`, `txSetStatementTimeout`, plus `set_access_mode` for the
+auto-commit connection. The *policy* (ids, idle sweep, cap, budgets) stays in
+`src/graph-do.ts`, where a Durable Object can own it without a lock.
+
+All four are candidates to upstream: each exposes something the engine already
+has and the wasm surface simply did not.
 
 ## 6. Failure modes already paid for
 
@@ -118,11 +144,17 @@ CLI has a close shape and the WASM surface did not.
 ```sh
 cd relate
 git checkout <new-tag>            # or git pull
-git apply ../patches/0001-relate-wasm-checkpoint.patch
+for patch in ../patches/0*.patch; do git apply "$patch"; done
 bash scripts/build-wasm.sh --mode release
 cd ..
 pnpm wasm:sync                    # vendors + verifies
 ```
+
+`verify-wasm.mjs` checks all four patches twice over: that the source fact each
+one introduces is present in the checkout, and that the vendored bundle carries
+its surface (a declaration in `relate.d.ts`, or — for the error envelope — the
+field names in the wasm binary). A patch that is written down but not in the
+bundle is a runtime failure waiting for its first caller.
 
 `pnpm wasm:sync` runs `scripts/verify-wasm.mjs` after copying. If the snippet's
 surface changed, it fails and names what drifted. Then:
@@ -134,7 +166,8 @@ surface changed, it fails and names what drifted. Then:
    **commit it in the same change** as the shim edit.
 
 Bump `contractVersion` in the manifest whenever the *shape* changes, so a
-reviewer can tell a routine re-vendor from a contract change.
+reviewer can tell a routine re-vendor from a contract change. It is at **2**
+since the four-patch surface landed.
 
 ## 8. What would make this unnecessary
 

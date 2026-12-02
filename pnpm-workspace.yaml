@@ -1,4 +1,4 @@
-onlyBuiltDependencies:
-  - workerd
-  - esbuild
-  - sharp
+allowBuilds:
+  esbuild: true
+  workerd: true
+  sharp: true

@@ -34,7 +34,7 @@ cp -R "$SRC/snippets" "$DEST/snippets"
 
 size=$(wc -c < "$DEST/relate_bg.wasm" | tr -d ' ')
 echo "[sync-wasm] vendored $(find "$DEST" -type f | wc -l | tr -d ' ') files, wasm ${size} bytes"
-echo "[sync-wasm] tip: 'release' is ~4.3 MB, 'dev' is ~13 MB — deploy the release build"
+echo "[sync-wasm] tip: 'release' is ~8 MB, 'dev' is ~13 MB — deploy the release build"
 
 # Re-record the bundle hashes and re-check the shim contract. A contract
 # failure here is the whole point of the check: the shim implements a browser

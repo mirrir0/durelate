@@ -58,6 +58,65 @@ export class RelateDb {
      * failed reset and a handle opened read-only both refuse.
      */
     reset(): void;
+    /**
+     * Refuse writes on the auto-commit connection (ADR-0742): a `READ`
+     * credential's statements that would change the graph or the catalog are
+     * rejected by the engine's own plan gate, before any work is done. A
+     * wasm host resolves the mode per request — the credential's, clamped by
+     * the request's own `accessMode`.
+     */
+    set_access_mode(read_only: boolean): void;
+    /**
+     * Bound every following statement on this handle (ADR-0692), in
+     * milliseconds. `None` or `0` clears the bound. A wasm build has no timer
+     * thread, so the budget is checked inline at the engine's cancellation
+     * points: a statement that never reaches one still runs to completion.
+     */
+    set_statement_timeout(millis?: number | null): void;
+    /**
+     * Drop every open transaction, rolling each back. Returns how many were
+     * dropped. A host calls this before a store-wide operation (import, wipe,
+     * reset) that the open pins would otherwise sit under.
+     */
+    txCloseAll(): number;
+    /**
+     * Run a script inside transaction `id`: one envelope per statement, as
+     * [`RelateDb::executeScript`] does.
+     */
+    txExecuteScript(id: number, script: string, params_json?: string | null): string[];
+    /**
+     * The ids of the transactions this handle still holds, ascending.
+     */
+    txOpen(): Uint32Array;
+    /**
+     * Bound the statements run inside transaction `id`, in milliseconds
+     * (ADR-0692). `None` or `0` clears the bound. Each transaction holds its
+     * own connection, so the budget is set per transaction, not on the
+     * auto-commit handle.
+     */
+    txSetStatementTimeout(id: number, millis?: number | null): boolean;
+    /**
+     * Open a managed transaction and return its id (ADR-0237).
+     *
+     * `readOnly` refuses writes on the transaction's connection with the
+     * engine's own `AccessMode` gate, before any work is done. The caller
+     * owns the id: it decides when to run, commit or roll back, and the host
+     * decides the idle policy — the engine only holds the pin.
+     */
+    tx_begin(read_only?: boolean | null): number;
+    /**
+     * Commit transaction `id` and release it. The envelope carries the
+     * engine's bookmark, if it produced one.
+     */
+    tx_commit(id: number): string;
+    /**
+     * Run one statement inside transaction `id`: its wire envelope.
+     */
+    tx_execute(id: number, query: string, params_json?: string | null): string;
+    /**
+     * Roll transaction `id` back and release it.
+     */
+    tx_rollback(id: number): string;
 }
 
 export function __start(): void;
@@ -82,9 +141,19 @@ export interface InitOutput {
     readonly relatedb_new: (a: number, b: number, c: number) => [number, number, number];
     readonly relatedb_open: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly relatedb_reset: (a: number) => [number, number];
+    readonly relatedb_set_access_mode: (a: number, b: number) => void;
+    readonly relatedb_set_statement_timeout: (a: number, b: number) => void;
+    readonly relatedb_txCloseAll: (a: number) => number;
+    readonly relatedb_txExecuteScript: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly relatedb_txOpen: (a: number) => [number, number];
+    readonly relatedb_txSetStatementTimeout: (a: number, b: number, c: number) => number;
+    readonly relatedb_tx_begin: (a: number, b: number) => [number, number, number];
+    readonly relatedb_tx_commit: (a: number, b: number) => [number, number];
+    readonly relatedb_tx_execute: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly relatedb_tx_rollback: (a: number, b: number) => [number, number];
     readonly renderResult: (a: number, b: number) => [number, number, number, number];
-    readonly wasm_bindgen_2eb60e49c9e1adad___convert__closures_____invoke___js_sys_1824e273a88c1c8___Function_fn_wasm_bindgen_2eb60e49c9e1adad___JsValue_____wasm_bindgen_2eb60e49c9e1adad___sys__Undefined___js_sys_1824e273a88c1c8___Function_fn_wasm_bindgen_2eb60e49c9e1adad___JsValue_____wasm_bindgen_2eb60e49c9e1adad___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_2eb60e49c9e1adad___convert__closures_____invoke___wasm_bindgen_2eb60e49c9e1adad___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_2eb60e49c9e1adad___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_5799b9f849fed7a1___convert__closures_____invoke___js_sys_b68f1174a6bc7b70___Function_fn_wasm_bindgen_5799b9f849fed7a1___JsValue_____wasm_bindgen_5799b9f849fed7a1___sys__Undefined___js_sys_b68f1174a6bc7b70___Function_fn_wasm_bindgen_5799b9f849fed7a1___JsValue_____wasm_bindgen_5799b9f849fed7a1___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_5799b9f849fed7a1___convert__closures_____invoke___wasm_bindgen_5799b9f849fed7a1___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_5799b9f849fed7a1___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

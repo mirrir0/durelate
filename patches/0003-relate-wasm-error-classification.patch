@@ -1,0 +1,66 @@
+diff --git a/relate/relate/src/binding.rs b/relate/relate/src/binding.rs
+index 43c10b4e..60001e08 100644
+--- a/relate/relate/src/binding.rs
++++ b/relate/relate/src/binding.rs
+@@ -229,7 +229,16 @@ fn optional_params(
+ ) -> Result<BTreeMap<String, Value>, serde_json::Value> {
+     match params_json.filter(|text| !text.trim().is_empty()) {
+         None => Ok(BTreeMap::new()),
+-        Some(text) => params_from_json(text).map_err(|message| wire::error_envelope(&message)),
++        Some(text) => params_from_json(text).map_err(|message| {
++            let mut envelope = wire::error_envelope(&message);
++            if let serde_json::Value::Object(object) = &mut envelope {
++                object.insert(
++                    "errorCode".into(),
++                    serde_json::Value::String("Neo.ClientError.Request.Invalid".into()),
++                );
++            }
++            envelope
++        }),
+     }
+ }
+ 
+@@ -240,10 +249,42 @@ fn optional_params(
+ fn statement_envelope(result: Result<QueryResult, Error>) -> serde_json::Value {
+     match result.and_then(|result| query_result_to_wire(&result)) {
+         Ok(envelope) => envelope,
+-        Err(e) => wire::error_envelope(&e.to_string()),
++        Err(e) => error_envelope(&e),
+     }
+ }
+ 
++/// The wire error envelope for a query-engine error: the one classification
++/// (ADR-0502 §2) beside the message a trust boundary may show.
++///
++/// `error` carries [`client_message`] — the engine's own text for compile and
++/// runtime failures, the fixed [`INTERNAL_MESSAGE`](crate::INTERNAL_MESSAGE)
++/// for the internal stage, so a binding never forwards a host path. The four
++/// classification fields are additive: a client that only reads `error` keeps
++/// working, and one that maps status codes no longer has to scan the text.
++fn error_envelope(error: &Error) -> serde_json::Value {
++    let info = crate::error_info(error);
++    let mut envelope = wire::error_envelope(&crate::client_message(error));
++    if let serde_json::Value::Object(object) = &mut envelope {
++        object.insert(
++            "errorCode".into(),
++            serde_json::Value::String(info.neo4j_code.to_string()),
++        );
++        object.insert(
++            "errorGqlStatus".into(),
++            serde_json::Value::String(info.gql_status.to_string()),
++        );
++        object.insert(
++            "errorStage".into(),
++            serde_json::Value::String(info.stage.as_str().to_string()),
++        );
++        object.insert(
++            "errorRetryable".into(),
++            serde_json::Value::Bool(info.retryable),
++        );
++    }
++    envelope
++}
++
+ /// Run a script of one or more statements and return one wire envelope per
+ /// statement run, in order.
+ ///

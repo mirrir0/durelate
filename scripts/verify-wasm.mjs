@@ -113,7 +113,7 @@ function checkManifest() {
     const manifest = {
       // Bumped by hand whenever the *contract* below changes, so a reviewer
       // can tell a re-vendor from a shape change.
-      contractVersion: 1,
+      contractVersion: 2,
       package: pkg.name,
       version: pkg.version,
       relateCommit: commit ?? null,
@@ -193,29 +193,89 @@ function checkContract() {
   if (!problems.length) console.log(`  contract ${SNIPPET_EXPORTS.length} exports, ${HANDLE_METHODS.length} handle methods`);
 }
 
-// --- 3. the engine patch is applied -----------------------------------------
+// --- 3. the engine patches are applied --------------------------------------
+
+/**
+ * Each patch the bundle carries: the file it must touch in the relate
+ * checkout, the source fact that proves it is applied, and the vendored
+ * declaration that proves the bundle was rebuilt after it. A patch that is
+ * written down but not in the bundle is a runtime failure waiting for the
+ * first caller, so the two halves are checked together.
+ */
+const PATCHES = [
+  {
+    file: "patches/0001-relate-wasm-checkpoint.patch",
+    source: "surfaces/relate-wasm/src/bindings.rs",
+    applied: /pub fn checkpoint\(&self\)/,
+    missing: "`pub fn checkpoint`",
+    where: "types",
+    declaration: /checkpoint\s*\(\s*\)/,
+    declared: "checkpoint()",
+  },
+  {
+    file: "patches/0002-relate-wasm-statement-deadline.patch",
+    source: "relate/relate-core/src/deadline.rs",
+    applied: /pub fn install_wasm_clock/,
+    missing: "`pub fn install_wasm_clock`",
+    where: "types",
+    declaration: /set_statement_timeout\s*\(/,
+    declared: "set_statement_timeout()",
+  },
+  {
+    file: "patches/0003-relate-wasm-error-classification.patch",
+    source: "relate/relate/src/binding.rs",
+    applied: /fn error_envelope\(error: &Error\)/,
+    missing: "`fn error_envelope(&Error)`",
+    // The classification rides the JSON envelope, so it lives in the wasm
+    // data section rather than the .d.ts — prove it from the binary.
+    where: "wasm",
+    declaration: /errorCode/,
+    declared: "the classified error envelope",
+  },
+  {
+    file: "patches/0004-relate-wasm-managed-transactions.patch",
+    source: "surfaces/relate-wasm/src/bindings.rs",
+    applied: /pub fn tx_begin\(&mut self/,
+    missing: "`pub fn tx_begin`",
+    where: "types",
+    declaration: /tx_begin\s*\(/,
+    declared: "tx_begin()",
+  },
+];
+
 function checkPatch() {
-  const bindings = path.join(RELATE, "surfaces/relate-wasm/src/bindings.rs");
-  if (!existsSync(bindings)) {
-    fail("relate checkout missing — cannot confirm the checkpoint patch is applied");
+  if (!existsSync(RELATE)) {
+    fail("relate checkout missing — cannot confirm the engine patches are applied");
     return;
-  }
-  const source = readFileSync(bindings, "utf8");
-  if (!/pub fn checkpoint\(&self\)/.test(source)) {
-    fail(
-      "relate/surfaces/relate-wasm/src/bindings.rs is missing `pub fn checkpoint` — " +
-        "apply patches/0001-relate-wasm-checkpoint.patch, then rebuild the bundle",
-    );
-    return;
-  }
-  if (!existsSync(path.join(ROOT, "patches", "0001-relate-wasm-checkpoint.patch"))) {
-    fail("patches/0001-relate-wasm-checkpoint.patch is missing — the patch must be reproducible");
   }
   const declarations = readFileSync(path.join(VENDOR, "relate.d.ts"), "utf8");
-  if (!/checkpoint\s*\(\s*\)/.test(declarations)) {
-    fail("the vendored relate.d.ts has no checkpoint() — the bundle predates the patch");
+  const wasm = readFileSync(path.join(VENDOR, "relate_bg.wasm"));
+  for (const patch of PATCHES) {
+    if (!existsSync(path.join(ROOT, patch.file))) {
+      fail(`${patch.file} is missing — the patch must be reproducible`);
+      continue;
+    }
+    const file = path.join(RELATE, patch.source);
+    if (!existsSync(file)) {
+      fail(`${patch.source} is missing from the relate checkout`);
+      continue;
+    }
+    if (!patch.applied.test(readFileSync(file, "utf8"))) {
+      fail(
+        `${patch.source} is missing ${patch.missing} — apply ${path.basename(patch.file)}, ` +
+          "then rebuild the bundle",
+      );
+      continue;
+    }
+    const present =
+      patch.where === "wasm"
+        ? wasm.includes(Buffer.from(patch.declaration.source))
+        : patch.declaration.test(declarations);
+    if (!present) {
+      fail(`the vendored bundle has no ${patch.declared} — it predates ${path.basename(patch.file)}`);
+    }
   }
-  if (!problems.length) console.log("  patch    checkpoint() present in source and bundle");
+  if (!problems.length) console.log(`  patches  ${PATCHES.length} applied and present in the bundle`);
 }
 
 // --- run --------------------------------------------------------------------

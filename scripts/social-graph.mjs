@@ -4,17 +4,19 @@
  *
  * Everything goes through the Neo4j Query API v2 surface:
  *
- *   POST /db/<graph>/query/v2   {"statement": "...", "parameters": {...}}
+ *   POST /db/<graph-id>/query/v2   {"statement": "...", "parameters": {...}}
  *
  * Seeding is five statements, not five hundred requests: each one `UNWIND`s a
  * parameter array and writes the whole collection in a single transaction-free
  * statement. That is the point of parameters — the graph is data, not DDL.
  *
  * Usage:
- *   node scripts/social-graph.mjs [--base URL] [--graph social] [--token TOK]
+ *   node scripts/social-graph.mjs --tenant-key tk_… [--base URL] [--name social]
+ *   node scripts/social-graph.mjs --id g_… --token ok_… [--base URL]
  *
- * Without --token the graph is minted (POST /graphs) and the token is printed
- * once; store it.
+ * A graph is addressed by its immutable id; `--name` is only the display name
+ * recorded in the registry. Without `--id`, the graph is minted (POST /graphs,
+ * which needs a tenant key) and its token is printed once — store it.
  */
 
 const args = process.argv.slice(2);
@@ -23,8 +25,10 @@ const flag = (name, fallback) => {
   return i === -1 ? fallback : args[i + 1];
 };
 
-const BASE = flag("base", "https://durelate-api-live-orchid-qgbek2zeuce7fdqc.mirri.workers.dev");
-const GRAPH = flag("graph", "social");
+const BASE = flag("base", process.env.DURELATE_URL ?? "http://127.0.0.1:8787");
+const NAME = flag("name", "social");
+const TENANT_KEY = flag("tenant-key", process.env.DURELATE_TENANT_KEY ?? null);
+let ID = flag("id", null);
 let TOKEN = flag("token", null);
 
 // --- a small, deterministic PRNG so the graph is reproducible --------------
@@ -127,13 +131,13 @@ function build(seed = 20261202) {
 }
 
 // --- transport -------------------------------------------------------------
-const headers = () => ({
+const headers = (token = TOKEN) => ({
   "content-type": "application/json",
-  ...(TOKEN ? { authorization: `Bearer ${TOKEN}` } : {}),
+  ...(token ? { authorization: `Bearer ${token}` } : {}),
 });
 
-async function call(path, init = {}) {
-  const response = await fetch(`${BASE}${path}`, { ...init, headers: { ...headers(), ...(init.headers ?? {}) } });
+async function call(path, init = {}, token = TOKEN) {
+  const response = await fetch(`${BASE}${path}`, { ...init, headers: { ...headers(token), ...(init.headers ?? {}) } });
   const text = await response.text();
   let body;
   try {
@@ -146,7 +150,7 @@ async function call(path, init = {}) {
 
 /** One auto-commit statement through Query API v2. Throws on an error envelope. */
 async function cypher(statement, parameters) {
-  const { status, body } = await call(`/db/${GRAPH}/query/v2`, {
+  const { status, body } = await call(`/db/${ID}/query/v2`, {
     method: "POST",
     body: JSON.stringify(parameters ? { statement, parameters } : { statement }),
   });
@@ -171,18 +175,27 @@ const section = (title) => console.log(`\n\x1b[1m${title}\x1b[0m`);
 
 // --- main ------------------------------------------------------------------
 async function main() {
-  if (!TOKEN) {
-    const { status, body } = await call("/graphs", {
-      method: "POST",
-      body: JSON.stringify({ name: GRAPH }),
-    });
+  if (!ID || !TOKEN) {
+    if (!TENANT_KEY) {
+      console.error(
+        "minting a graph needs a tenant key: pass --tenant-key tk_… (or DURELATE_TENANT_KEY),\n" +
+          "or address an existing graph with --id g_… --token ok_…",
+      );
+      process.exit(1);
+    }
+    const { status, body } = await call(
+      "/graphs",
+      { method: "POST", body: JSON.stringify({ name: NAME }) },
+      TENANT_KEY,
+    );
     if (status === 409) {
-      console.error(`graph '${GRAPH}' already exists — pass --token <token>`);
+      console.error(`graph name '${NAME}' is already used by this tenant — pass --id and --token`);
       process.exit(1);
     }
     if (status !== 201) throw new Error(`mint failed: ${status} ${JSON.stringify(body)}`);
+    ID = body.id;
     TOKEN = body.token;
-    console.log(`\x1b[1mminted graph '${body.name}'\x1b[0m`);
+    console.log(`\x1b[1mminted graph ${body.id} (name ${JSON.stringify(body.name)})\x1b[0m`);
     console.log(`token (shown once): \x1b[33m${body.token}\x1b[0m`);
   }
 
@@ -379,7 +392,7 @@ async function main() {
   );
 
   section("Snapshot");
-  const exported = await call(`/graphs/${GRAPH}/export`, { method: "POST" });
+  const exported = await call(`/graphs/${ID}/export`, { method: "POST" });
   if (exported.status === 201) {
     const s = exported.body.snapshot;
     console.log(`  archived ${s.bytes} bytes as ${s.id} (sha256 ${s.sha256.slice(0, 16)}…)`);
@@ -387,7 +400,7 @@ async function main() {
     console.log(`  export failed: ${exported.status} ${JSON.stringify(exported.body).slice(0, 200)}`);
   }
 
-  console.log(`\n\x1b[1mendpoint\x1b[0m  ${BASE}/db/${GRAPH}/query/v2`);
+  console.log(`\n\x1b[1mendpoint\x1b[0m  ${BASE}/db/${ID}/query/v2`);
   console.log(`\x1b[1mtoken\x1b[0m     ${TOKEN}`);
 }
 

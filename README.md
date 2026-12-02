@@ -1,28 +1,44 @@
-# durelate
+# durelate: Relate Serverlessly
 
 Arbitrary numbers of durable [Relate](https://relatedb.ai) graphs on Cloudflare —
-Cypher in, Cypher out, one Durable Object per graph, snapshots archived in D1.
+Cypher in, Cypher out, one Durable Object per graph, snapshots archived in D1
+and mirrored in R2.
 
 ```sh
-curl -s -X POST https://durelate-api-live-orchid-qgbek2zeuce7fdqc.mirri.workers.dev/graphs
-# { "name": "g-da5f159fe2fc", "token": "0ed1d8…", "url": "…" }
+# the Worker's URL: `alchemy deploy` prints it, and it is in the stack output
+BASE=https://durelate-api-live-orchid-z7jqg2mycoguunle.mirri.workers.dev
 
-curl -s -X POST …/graphs/g-da5f159fe2fc/query \
-  -H "authorization: Bearer 0ed1d8…" -H 'content-type: application/json' \
-  -d '{"cypher":"RETURN 1 + 2 AS sum"}'
+# operator: a tenant, whose key is the credential that mints graphs
+curl -s -X POST $BASE/tenants -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"name":"acme"}'
+# { "id": "t_…", "name": "acme", "key": "tk_…" }
+
+# tenant: a graph. The token is shown once.
+curl -s -X POST $BASE/graphs -H "authorization: Bearer tk_…" \
+  -H 'content-type: application/json' -d '{"name":"social"}'
+# { "id": "g_01M8…", "name": "social", "token": "ok_…" }
+
+# owner: a statement, over Neo4j Query API v2
+curl -s -u "neo4j:ok_…" -H 'content-type: application/json' \
+  -d '{"statement":"RETURN 1 + 2 AS sum"}' \
+  "$BASE/db/g_01M8…/query/v2"
+# {"data":{"fields":["sum"],"values":[[3]]}}
 ```
 
 ## Shape
 
 ```
 Worker (control plane)            Durable Object (one per graph)
-  POST /graphs        mint          Graph
-  POST /graphs/:n/query  ─────────►  relate_bg.wasm (upstream, unmodified)
-  POST /graphs/:n/export            over a SQLite VFS in ctx.storage
-  POST /graphs/:n/import
+  POST /tenants       mint          Graph
+  POST /graphs        mint   ────►  relate_bg.wasm (upstream + four patches)
+  POST /db/:id/query/v2             over a SQLite VFS in ctx.storage
+  POST /graphs/:id/query              • tokens (owner + data, hashed)
+  POST /graphs/:id/schema             • transactions (begin/commit/rollback)
+  POST /graphs/:id/export             • audit ring (statements, never values)
+  POST /graphs/:id/import             • checkpoint alarm
         │
-        ├─► D1   graph index + snapshot chunks   (source of truth)
-        └─► R2   snapshot mirror                 (bulk bytes)
+        ├─► D1   tenants, graph index, snapshots, control events
+        └─► R2   snapshot mirror (bulk bytes)
 ```
 
 ## Why it is built this way
@@ -33,21 +49,26 @@ the only Cloudflare primitive with all three: one execution context, synchronous
 SQLite, state that outlives the isolate. "Arbitrary numbers" is free — you name
 an object, you have a graph.
 
-**The engine is upstream, plus six lines.** The WASM bundle opens its durable
-store with `RelateDb.open("opfs://<name>")`, which only touches four browser
-calls and six synchronous methods. `src/opfs-shim.ts` implements exactly those
-over `ctx.storage.sql`, so the stock bundle persists to Durable Object storage
+**The engine is upstream, plus four patches.** The WASM bundle opens its durable
+store with `RelateDb.open("opfs://<id>")`, which only touches four browser calls
+and six synchronous methods. `src/opfs-shim.ts` implements exactly those over
+`ctx.storage.sql`, so the stock bundle persists to Durable Object storage
 unchanged — catalog, slot pool, freelist and VFS semantics all stay
-upstream-owned. The one exception is `patches/0001-relate-wasm-checkpoint.patch`,
-which exposes the engine's existing `checkpoint_if_pending()` so a graph can
-fold its WAL.
+upstream-owned. The four patches in `patches/` are the only engine changes, each
+one small and each one verified:
 
-That shim is an adapter whose far side we do not own, so the coupling is
-written down and enforced: **[docs/OPFS-SHIM.md](docs/OPFS-SHIM.md)** is the
-contract, and `pnpm wasm:verify` fails the build when a rebuilt bundle drifts
-from it (changed exports, a new handle method, a renamed slot file) or when the
-engine patch is missing. `pnpm wasm:sync` records a manifest of the vendored
-bytes plus the upstream commit, so a re-vendor is always a reviewed change.
+| Patch | What it adds | Why the host needs it |
+|---|---|---|
+| 0001 | `checkpoint()` | no background checkpoint thread on wasm |
+| 0002 | statement deadline on wasm | no timer thread: the budget is polled at the engine's cancellation points |
+| 0003 | `errorCode` / `gqlStatus` / `stage` / `retryable` in the envelope, and `client_message` | the engine already classifies its errors; the wire should carry the classification, not a substring guess |
+| 0004 | `begin` / `run` / `commit` / `rollback`, access mode, per-transaction budget | Query API v2's managed transactions |
+
+That shim is an adapter whose far side we do not own, so the coupling is written
+down and enforced: **[docs/OPFS-SHIM.md](docs/OPFS-SHIM.md)** is the contract, and
+`pnpm wasm:verify` fails the build when a rebuilt bundle drifts from it (changed
+exports, a new handle method, a renamed slot file), when one of the four patches
+is missing from the checkout, or when the vendored bundle predates a patch.
 
 Two details make that work:
 
@@ -65,96 +86,195 @@ import is a write, and the round trip is byte-exact because it is the same
 representation the engine already reads. D1 holds the chunks; R2 holds a mirror,
 so an evicted D1 database still leaves the archive recoverable.
 
-**Claims are per graph, from birth.** `POST /graphs` mints a 32-byte token,
-stores only its SHA-256 in the object, and returns it once. The object verifies
-every request itself — so authorization survives losing the D1 index entirely.
+**Ids are identity; names are labels.** A graph's id (`g_<ULID>`) is opaque,
+immutable, and the only thing durelate addresses it by — the Durable Object name,
+the OPFS store name, every URL segment. The human name is a D1 column, unique per
+tenant, editable with `PATCH /graphs/:id`; renaming cannot move a byte of
+storage.
 
-## API
+**Credentials are per graph, from birth.** `POST /graphs` mints an owner token
+(`ok_…`), stores only its SHA-256 in the object, and returns it once. The object
+verifies every request itself — so authorization survives losing the D1 registry
+entirely. An owner can mint data tokens (`dk_…`) that carry a mode
+(`read` / `read_write`), a row budget, a statement budget and an optional expiry,
+and can revoke them. A data token reaches statements and the schema; nothing
+else.
+
+## The wire
 
 ### Neo4j Query API v2
 
-The graph name *is* the database name, so `/db/<graph>/query/v2` runs Cypher
-against that graph with any HTTP client:
+The graph id *is* the database name, so `/db/<id>/query/v2` runs Cypher against
+that graph with any HTTP client:
 
 ```sh
 # discovery document (public — what tooling probes before it has credentials)
 curl -s $BASE/
 
-# one auto-commit statement; password is the graph token
+# one auto-commit statement; password is the graph's owner or data token
 curl -s -u "neo4j:$TOKEN" -H 'content-type: application/json' \
   -d '{"statement":"MATCH (p:Person) RETURN p.name AS name"}' \
-  "$BASE/db/$NAME/query/v2"
+  "$BASE/db/$ID/query/v2"
 # {"data":{"fields":["name"],"values":[["Ada"]]}}
 
-# Bearer works too, and parameters bind
+# Bearer works too, parameters bind, and the budget is per request
 curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
-  -d '{"statement":"RETURN $n AS n","parameters":{"n":42}}' \
-  "$BASE/db/$NAME/query/v2"
+  -d '{"statement":"RETURN $n AS n","parameters":{"n":42},"maxExecutionTime":250}' \
+  "$BASE/db/$ID/query/v2"
 ```
 
 - `GET /` — discovery (`query`, `transaction`, `neo4j_version`, `neo4j_edition`,
-  `auth_config`). Public, and answered before the D1 gate so it survives an
-  unavailable registry.
-- `POST /db/:graph/query/v2` — auto-commit statement. Accepts
-  `application/json` and the `application/vnd.neo4j.query*` family; anything
-  else is `415`.
-- Errors are `{"errors":[{"code","message"}]}`; the engine's message passes
-  through verbatim and only the code is classified.
-- `/tx` routes answer a typed error — see the limits below.
+  `auth_config`, plus durelate's own `durelate` block). Public, and answered
+  before the D1 gate so it survives an unavailable registry.
+- `POST /db/:id/query/v2` — auto-commit statement. Accepts `application/json`
+  and the `application/vnd.neo4j.query*` family; anything else is `415`.
+- `maxExecutionTime` is **milliseconds** and is clamped by the credential's
+  budget and the deployment's ceiling. `maxExecutionTimeMs` is accepted as the
+  explicit spelling. (Relate's *native* HTTP surface reads seconds; durelate
+  follows Neo4j's unit and documents the difference.) Read the limit below
+  before relying on it in production.
+- Errors are `{"errors":[{"code","message"}]}`. The code is the engine's own
+  classification — `Neo.ClientError.Statement.SyntaxError`,
+  `Neo.ClientError.Statement.AccessMode`,
+  `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` — and the
+  message is the one a trust boundary may show: internal failures return a fixed
+  text rather than a host path.
+- `/tx` routes are real managed transactions (below).
 
 `neo4j-driver` will **not** connect: it speaks Bolt only (`neo4j://`,
 `bolt://`, and the TLS variants) and has no HTTP transport. This endpoint is for
 HTTP clients, `relate pull`/`push`, and anything that speaks Query API v2.
 
-### durelate routes
+### Versioned documents
 
-| Route | Purpose |
-|---|---|
-| `POST /graphs` | Mint a graph. `{name?}` → `{name, token}`; the token is shown once. |
-| `GET /graphs` | Index of every graph. Requires `ADMIN_TOKEN`; disabled when unset. |
-| `GET /graphs/:name` | Size and readiness. |
-| `DELETE /graphs/:name` | Wipe the object and deregister it. |
-| `POST /graphs/:name/query` | One statement. `{cypher, params?}` → wire envelope. |
-| `POST /graphs/:name/script` | Many statements → array of envelopes. |
-| `POST /graphs/:name/export` | Snapshot to D1 + R2 → snapshot record. |
-| `POST /graphs/:name/import` | `{snapshotId}` → restore into the object. |
-| `GET /graphs/:name/snapshots` | Snapshot history for one graph. |
-| `GET /snapshots/:id` | Download an image (`x-durelate-sha256` header). |
-| `GET /service` | The route map (the old `GET /` banner). |
+One version header, `x-durelate-version: 1`, on every JSON response, and one
+document that describes the whole contract: `GET /openapi.json` (OpenAPI 3.1).
+Breaking changes bump the version; additive fields do not.
 
-## A social graph, end to end
+### Caps
 
-`scripts/social-graph.mjs` mints a graph, seeds 36 people / 165 follows / 102
-posts / 287 likes through Query API v2, then runs the queries you would actually
-want:
+A Durable Object has 128 MB and one thread, and the engine materialises a whole
+result before the reply seam — there is no cursor to abandon. So the answer is
+bounded, and a request that exceeds the bound gets a typed error instead of an
+out-of-memory kill:
 
-```sh
-pnpm social-graph                     # mints a graph named 'social', prints the token once
-pnpm social-graph --token <token>     # re-run the queries against it
+| Cap | Default | Env | Refusal |
+|---|---|---|---|
+| rows per statement | 10 000 | `MAX_ROWS` | `Neo.ClientError.Statement.ResultLimitExceeded` |
+| envelope bytes | 4 MiB | `MAX_ENVELOPE_BYTES` | same |
+| request body | 1 MiB | `MAX_BODY_BYTES` | `Neo.ClientError.Request.EntityTooLarge` |
+| statement budget | 30 s | `MAX_EXECUTION_MS` | the engine's `TransactionTimedOut…` |
+| import bytes | 64 MiB | `MAX_IMPORT_BYTES` | `EntityTooLarge` |
+
+A data token may narrow any of these; it can never widen one.
+
+### Transactions
+
+`POST /db/:id/query/v2/tx` opens one, `POST …/tx/:tx` runs in it, `POST
+…/tx/:tx/commit` commits, `DELETE …/tx/:tx` rolls back — the same shape as the
+native surface. The registry lives in the object: ids are process-local
+(`tx-1`, …), an idle transaction is swept after 60 s (`TX_IDLE_MS`) on the next
+tx route or the alarm, at most 32 may be open at once, and `accessMode: "READ"`
+is enforced by the engine's own plan gate. A statement that fails poisons its
+transaction (the engine requires a rollback), and commit says so.
+
+## The schema system
+
+`GET /graphs/:id/schema` answers what a graph *is*, as a versioned document. It
+is built from Cypher's own surface — `SHOW CURRENT GRAPH TYPE`, `SHOW
+CONSTRAINTS`, `SHOW INDEXES`, `db.labels()`, `db.relationshipTypes()`,
+`db.propertyKeys()`, `db.ontology.get()` — and publishes **element types**, not a
+flat label list:
+
+```json
+{
+  "version": "9c1f…",
+  "graph": "g_01M8…",
+  "graph_type": { "specification": "{ (:`Person` => :`Resident` {`name` :: STRING NOT NULL}), … }", "parsed": true },
+  "element_types": {
+    "nodes": [
+      { "id": "nt:Person", "kind": "node", "identifying_label": "Person",
+        "labels": ["Person", "Resident"],
+        "properties": [{ "key": "name", "type": "STRING", "required": true }],
+        "declared": true },
+      { "id": "nt:Loose", "kind": "node", "identifying_label": "Loose",
+        "labels": ["Loose"], "properties": [], "declared": false }
+    ],
+    "relationships": [
+      { "id": "rt:FOLLOWS", "kind": "relationship", "type": "FOLLOWS",
+        "source": ["nt:Person"], "target": ["nt:Person"],
+        "properties": [{ "key": "since", "type": "INTEGER", "required": false }],
+        "declared": true }
+    ]
+  },
+  "labels": ["Person", "Resident", "Loose"],
+  "relationship_types": ["FOLLOWS"],
+  "property_keys": ["name", "since"],
+  "constraints": [ … ],
+  "indexes": [ … ],
+  "ontology": null
+}
 ```
 
-Seeding is five statements, not five hundred requests — each `UNWIND`s a
-parameter array and writes the whole collection at once. That is what parameters
-are for: the graph is data, not DDL.
+Three rules keep it honest:
 
-Measured on the live deployment:
+1. **The unit is the element type.** A grant on a bare label is ambiguous — a
+   node with `:Person` may also carry `:Resident`, and a grant on `:Resident`
+   would silently cover it. An element type carries its implied labels and, for
+   relationships, its endpoints, so a grant cannot widen by accident. This is
+   exactly Cypher's own model (`SHOW CURRENT GRAPH TYPE`), which is why a future
+   ACL engine can be built against it without inventing a second schema.
+2. **Types are declared or absent.** A property is `ANY` unless the graph type
+   or a `*_PROPERTY_TYPE` constraint says otherwise. Cypher's catalog carries no
+   types, and inferring them by sampling is a scan that changes without DDL.
+3. **Counts are opt-in** (`?counts=true`) because counting is a scan, and they
+   never enter the version.
 
-| | |
-|---|---|
-| Most followed | `edsger-dijkstra` 17, `barbara-liskov` 16, `grace-hopper` 13 |
-| Mutual follows | 19 pairs |
-| Farthest reachable from `ada-lovelace` | 3 hops (`ada → grace → zara → brendan`) |
-| Unreachable within 6 hops | 0 of 35 |
-| City density | Bogotá 23 internal follows, Nairobi 22, Montreal 2 |
-| Snapshot | 142 KB image, archived to D1 + R2 |
+`x-durelate-schema-version` is the sha256 of the schema-bearing document. Two
+reads of an unchanged schema agree; a new label, type, constraint, index or
+ontology moves it. A graph with no graph type still publishes its catalog labels
+as `declared: false` element types — addressable, with nothing guessed.
 
-## Folding the WAL
+## API
 
-`POST /graphs/:name/checkpoint` folds the write-ahead log into the snapshot:
+| Route | Credential | Purpose |
+|---|---|---|
+| `POST /tenants` | operator | Create a tenant; the key is shown once. |
+| `GET /tenants` | operator | List tenants. |
+| `DELETE /tenants/:id` | operator | Delete a tenant (`?force` with graphs). |
+| `POST /graphs` | tenant | Mint a graph. `{name?}` → `{id, name, token}`. |
+| `GET /graphs` | tenant | This tenant's graphs (operator: every graph). |
+| `GET /graphs/:id` | owner, data | Size, readiness, token and transaction counts. |
+| `PATCH /graphs/:id` | owner | Rename. Nothing in storage moves. |
+| `DELETE /graphs/:id` | owner | Archive a `pre-delete` image, then destroy. |
+| `POST /graphs/:id/query` | owner, data | One statement → wire envelope. |
+| `POST /graphs/:id/script` | owner, data | Many statements → array of envelopes. |
+| `GET /graphs/:id/schema` | owner, data | The schema document (`?counts=true`). |
+| `GET /graphs/:id/audit` | owner | The query ring (`?since=`, `?limit=`). |
+| `GET /graphs/:id/events` | owner | Control-plane events from D1. |
+| `POST /graphs/:id/checkpoint` | owner | Fold the WAL now. |
+| `POST /graphs/:id/export` | owner | Snapshot to D1 + R2 → record. |
+| `POST /graphs/:id/import` | owner | `{snapshotId}` → restore, archiving the pre-image. |
+| `GET /graphs/:id/snapshots` | owner | Snapshot history. |
+| `GET /graphs/:id/snapshots/:sid` | owner | Download an image (`x-durelate-sha256`). |
+| `DELETE /graphs/:id/snapshots/:sid` | owner | Purge a snapshot. |
+| `POST /graphs/:id/tokens` | owner | Mint a data token. |
+| `GET /graphs/:id/tokens` | owner | List data tokens (never secrets). |
+| `DELETE /graphs/:id/tokens/:tid` | owner | Revoke a data token. |
+| `POST /graphs/:id/prune` | operator | Drop an inert registry row. |
+| `POST /graphs/adopt` | operator | Re-register a live object. |
+| `POST /db/:id/query/v2` | owner, data | Query API v2 statement. |
+| `POST /db/:id/query/v2/tx…` | owner, data | Managed transactions. |
+| `GET /`, `/service`, `/openapi.json` | none | Discovery, route map, contract. |
+
+## Durability
+
+**Folding the WAL.** `POST /graphs/:id/checkpoint` folds the write-ahead log into
+the snapshot:
 
 ```sh
-curl -s -X POST "$BASE/graphs/social/checkpoint" -H "authorization: Bearer $TOKEN"
-# {"name":"social","before":270745,"after":76447,"folded":194298}
+curl -s -X POST "$BASE/graphs/$ID/checkpoint" -H "authorization: Bearer $TOKEN"
+# {"id":"g_…","before":270745,"after":76447,"folded":194298}
 ```
 
 Three things had to line up, and only the first is obvious:
@@ -175,62 +295,176 @@ Three things had to line up, and only the first is obvious:
    `reclaim` now refuses unless every catalog entry resolves and the store
    names both `graph.json` and a `wal/` file.
 
-Exports use the same live-slot set, so an image is the graph, not the graph
-plus its history: the social graph exports as 5 files / 76 KB instead of 65
-files / 350 KB, and restores byte-exact.
+Folding is host-driven, because the wasm build has no timer thread:
 
-## Build
+- **size budget** — a write that pushes the store past 256 KB since the last fold
+  folds immediately;
+- **alarm backstop** — the first write after a fold arms a 60-second alarm, so a
+  graph written once and then left alone still folds (and an untouched graph's
+  alarm does nothing);
+- **before every export**, and on `POST /graphs/:id/checkpoint`.
 
-```sh
-pnpm wasm:sync      # vendor the bundle, re-record MANIFEST.json, verify the contract
-pnpm typecheck      # tsc + the shim contract gate
-pnpm deploy         # provision + upload
+Exports use the live-slot set, so an image is the graph, not the graph plus its
+history: the social graph exports as ~5 files / 77 KB instead of 65 files /
+350 KB, and restores byte-exact.
+
+**Restores are atomic with respect to use.** Every engine-touching request runs
+on one queue inside the object, so a restore cannot land between an open's
+`await` and its assignment. Import closes every transaction, drops the engine,
+replaces the tables, and the next query reopens — it never sees a half-restored
+store.
+
+**Destroying and importing archive first.** `DELETE /graphs/:id` writes a
+`pre-delete` image; `POST …/import` writes a `pre-import` image of what it
+replaces. Both are addressable by id after the operation and purgeable with
+`DELETE …/snapshots/:sid`; they expire after 30 days, swept on the next write.
+
+## Audit
+
+Every statement leaves an entry in the graph's ring — the last 1 000:
+
+```
+ts · principal (owner, or dk_<id>) · mode · statement head (256 chars) · sha256(statement + params) · rows · elapsed_ms · error code
 ```
 
+Parameter **values** are never stored: they are where an agent puts the emails,
+ids and tokens the product exists to protect. The hash is stable across key
+order, so the same call is correlatable without keeping its content.
+`GET /graphs/:id/audit?since=<seq>` pages it. Control-plane events — created,
+renamed, exported, imported, deleted, checkpointed, token minted/revoked — go to
+D1 instead, where they outlive the graph, and are readable at
+`GET /graphs/:id/events`.
+
+## A social graph, end to end
+
+`scripts/social-graph.mjs` mints a graph, seeds 36 people / 165 follows / 102
+posts / 287 likes through Query API v2, then runs the queries you would actually
+want:
+
+```sh
+pnpm dev                                   # local stack on 127.0.0.1:8787
+DURELATE_TENANT_KEY=tk_… pnpm social-graph  # mints a graph, prints its token once
+DURELATE_URL=… node scripts/social-graph.mjs --id g_… --token ok_…
+```
+
+Seeding is five statements, not five hundred requests — each `UNWIND`s a
+parameter array and writes the whole collection at once. That is what parameters
+are for: the graph is data, not DDL.
+
+Measured locally:
+
+| | |
+|---|---|
+| Most followed | `edsger-dijkstra` 17, `barbara-liskov` 16, `grace-hopper` 13 |
+| Mutual follows | 19 pairs |
+| Farthest reachable from `ada-lovelace` | 3 hops |
+| City density | Bogotá 23 internal follows, Nairobi 22, Montreal 2 |
+| Snapshot | ~77 KB image, archived to D1 + R2 |
+
+## Build and run
+
+```sh
+pnpm install
+pnpm dev            # wrangler dev on 127.0.0.1:8787 (local D1 + R2 emulation)
+pnpm typecheck      # tsc + the shim/patch contract gate
+pnpm test           # all three layers
+```
+
+The tests are three layers, each proving something the others cannot:
+
+| Command | Where it runs | What it proves |
+|---|---|---|
+| `pnpm test:unit` | bun | the pure parts: the graph-type parser, ids/tokens, caps, the v2 translation, audit hashing, the schema document |
+| `pnpm test:workerd` | workerd, in-process | the real object: shim, catalog, image round-trip, schema derivation, tokens, transactions, timeout, audit — real DO SQLite and the real wasm |
+| `pnpm test:blackbox` | against a URL | the wire: mint → query → schema → caps → tx → export/import → delete, as a client sees it. The statement-timeout case lives in the workerd layer only: it is the one behaviour that differs between a local runtime and a deployed Worker (see the limits). |
+
+`pnpm test:blackbox` needs a running stack (`pnpm dev`, or `DURELATE_URL`).
+
+### Deploying
+
+```sh
+DURELATE_ADMIN_TOKEN=… pnpm deploy
+```
+
+The stack (`alchemy.run.ts`) provisions the R2 bucket, the D1 database, the
+Durable Object class and the Worker. State lives in the Cloudflare state store,
+so a deploy is reproducible from any machine — including CI, where nothing but a
+Cloudflare token exists. `DURELATE_STATE=local` falls back to `.alchemy/state`
+for a laptop that would rather not bootstrap one.
+
+CI (`.github/workflows/ci.yml`) runs typecheck, the contract gate and all three
+test layers on every push and pull request, then deploys `main`. A pull request
+deploys a preview stage and destroys it when the PR closes
+(`.github/workflows/preview.yml`), if the Cloudflare secrets are present.
+
+A stack deployed with `DURELATE_STATE=local` can be torn down one request at a
+time — `alchemy destroy` issues its deletes in a burst, and one `429` fails the
+run and skips everything behind it:
+
+```sh
+python3 scripts/teardown.py                       # dry run: what it would delete
+python3 scripts/teardown.py --apply --gap 8       # worker → bucket objects → bucket → D1
+```
+
+Every step is idempotent (a `404` is done), so a throttled run can simply be
+re-run.
+
+### Rebuilding the engine
+
 `relate/` is not part of this repo. Clone it at the commit pinned in
-`src/relate-wasm/MANIFEST.json`, apply the patch, and build:
+`src/relate-wasm/MANIFEST.json`, apply the four patches, and build:
 
 ```sh
 git clone git@github.com:relatedb/relate.git
 cd relate && git checkout 78e218e2   # see MANIFEST.json → relateCommit
-git apply ../patches/0001-relate-wasm-checkpoint.patch
+for patch in ../patches/0*.patch; do git apply "$patch"; done
 bash scripts/build-wasm.sh --mode release
 cd .. && pnpm wasm:sync
 ```
 
-The vendored bundle is the **dev** build (13 MB). For production, rebuild it in
-release mode (~4.3 MB) and re-sync:
-
-```sh
-cd relate && bash scripts/build-wasm.sh --mode release && cd ..
-pnpm wasm:sync
-```
-
-Upgrading Relate itself — re-applying the patch, reading a contract failure,
-and what to do about it — is [docs/OPFS-SHIM.md §7](docs/OPFS-SHIM.md).
+The vendored bundle is the **release** build (~8 MB). Upgrading Relate itself —
+re-applying the patches, reading a contract failure, and what to do about it — is
+[docs/OPFS-SHIM.md §7](docs/OPFS-SHIM.md).
 
 ## Known limits
 
-- **No statement timeout.** The wasm build has no timer thread and a Durable
-  Object is single-threaded, so a runaway Cypher blocks its own object until the
-  isolate is killed. The fix is a per-query sandbox (Worker Loader), not a
-  bigger timeout.
-- **Checkpointing is host-driven.** Relate's automatic checkpoint fires at 64 MiB
-  or 10 000 commits, and the background timer that also folds on an interval
-  does not exist on wasm (`spawn_interval_worker` returns `Ok(None)`). `db.checkpoint`
-  is a declared-but-`.executable(false)` procedure, so it cannot be called from
-  Cypher either. The WASM surface therefore exposes `checkpoint()` (a 6-line
-  addition to `surfaces/relate-wasm/src/bindings.rs`), and the object folds when
-  the store grows past `CHECKPOINT_GROWTH_BYTES`, before every export, and on
-  `POST /graphs/:name/checkpoint`.
-- **Import is not concurrent with use.** Restoring drops the open engine first;
-  queries during a restore are refused.
-- **No explicit transactions.** Query API v2's `/tx` routes are refused rather
-  than faked: the WASM bundle exposes `execute`/`executeScript` and no
-  begin/commit, so there is no transaction to pin across requests.
-- **v2 error codes are inferred.** The WASM envelope carries an error message
-  and no SQLSTATE, so `codeFor` classifies on the message text.
-- **The D1 index is best-effort.** It can drift from reality (a failed create
-  leaves an inert object). Authorization never depends on it.
-- **State is local.** `Alchemy.localState()` — a prototype convenience. CI needs
-  a remote state store.
+- **The statement budget cannot fire in production.** This is the sharpest
+  limit in the system, and it was measured, not guessed. The wasm build has no
+  timer thread, so the budget is enforced inline at the engine's cancellation
+  points, against a host clock (`performance.now()`, patch 0002). Locally that
+  works: a 1 ms budget cancels a million-row `UNWIND` in 48 ms. **On Cloudflare
+  a Worker freezes time for the duration of a request**, so neither
+  `performance.now()` nor `Date.now()` advances inside a CPU-bound statement —
+  the same query with a 1 ms budget runs to completion (1.9 s live) and returns
+  its result. The real bound there is the platform's own CPU limit, which
+  resets the isolate (`Durable Object's isolate exceeded its memory limit and
+  was reset`); the graph survives, the request does not. So: the deadline is
+  correct and enforced wherever the clock advances (local dev, `workerd` under
+  test, any future Worker Loader or container host), and is inert on Workers
+  today. Making it real needs the engine in a separate execution context —
+  which costs the synchronous storage model, because a sandbox cannot reach
+  `ctx.storage.sql`, so every query would become export → run → import.
+- **Folding needs the host.** No timer thread means no automatic fold on a
+  cadence: the object arms an alarm, and an alarm is the only clock it has.
+- **One writer.** A Durable Object is single-threaded, so statements serialise
+  inside a graph. That is the engine's own model, and it is why the transaction
+  registry needs no locks — but it also means one slow statement delays the next.
+- **Import replaces, it does not merge.** It is reversible through the
+  `pre-import` image, not incremental.
+- **Storage is reported, not enforced.** A write cannot be refused
+  mid-statement without a transaction to unwind, so `GET /graphs/:id` reports
+  bytes and the caller alerts on them.
+- **The registry is best-effort.** A graph row can drift from its object (a
+  create that dies between the claim and the flip leaves a `pending` row). It is
+  visible and prunable; authorization never depends on it.
+- **The schema is a document, not a policy engine.** It publishes element types,
+  constraints, indexes and the ontology so an ACL can be built against them. v1
+  enforces mode and caps, not per-label grants — that integration is out of
+  scope here, by decision.
+- **No Bolt, no `.rl` bundles.** The data plane is HTTP Query API v2. Snapshots
+  are durelate's own `DRLI1` image; `relate pull`/`push` reach a graph through
+  the v2 endpoint, not through a bundle.
+- **`SHOW CURRENT GRAPH TYPE` must be parseable.** The parser reads the
+  engine-printed specification. An unreadable form never fails the route — the
+  document says `parsed: false` and carries the specification verbatim — but the
+  element types are then absent until the parser learns the form.

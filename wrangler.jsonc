@@ -1,0 +1,34 @@
+{
+  // Local development and the in-workerd test suite. Deployment is Alchemy's
+  // job (`alchemy.run.ts`); this file exists so `wrangler dev` and
+  // `@cloudflare/vitest-pool-workers` can run the same Worker and Durable
+  // Object with local D1/R2 emulation.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "durelate-local",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-11-02",
+  "rules": [
+    { "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "GRAPH", "class_name": "Graph" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Graph"] }],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "durelate-local",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "r2_buckets": [{ "binding": "SNAPSHOTS", "bucket_name": "durelate-local" }],
+  "vars": {
+    "ADMIN_TOKEN": "local-operator-token",
+    "MAX_ROWS": "10000",
+    "MAX_ENVELOPE_BYTES": "4194304",
+    "MAX_BODY_BYTES": "1048576",
+    "MAX_EXECUTION_MS": "30000",
+    "MAX_IMPORT_BYTES": "67108864",
+    "TX_IDLE_MS": "60000"
+  }
+}

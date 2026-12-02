@@ -1,17 +1,33 @@
 import type { Graph } from "./graph-do.ts";
 
 /**
- * The Worker's bindings. Kept hand-written rather than inferred from the
- * Stack so the runtime files do not import `alchemy.run.ts` (which would
- * pull the whole provider graph into the bundle).
+ * The Worker's bindings. Kept hand-written rather than inferred from the Stack
+ * so the runtime files do not import `alchemy.run.ts` (which would pull the
+ * whole provider graph into the bundle).
  */
 export interface Env {
-  /** D1: the graph index and the snapshot archive. */
+  /** D1: tenants, the graph index, the snapshot archive, control events. */
   DB: D1Database;
   /** R2: the bulk mirror for snapshot bodies. */
   SNAPSHOTS: R2Bucket;
   /** The Durable Object namespace; one object per graph. */
   GRAPH: DurableObjectNamespace<Graph>;
-  /** When set, enables `GET /graphs` (the index of every graph name). */
+  /**
+   * Enables the operator routes: `POST /tenants`, `GET /tenants`,
+   * `GET /graphs` (every tenant's graphs), and `POST /graphs/:id/prune`.
+   * Unset disables them, so a deployment without one has no operator surface.
+   */
   ADMIN_TOKEN?: string;
+  /** Rows one statement may return. Default 10 000. */
+  MAX_ROWS?: string;
+  /** Serialized bytes one envelope may occupy. Default 4 MiB. */
+  MAX_ENVELOPE_BYTES?: string;
+  /** Bytes one request body may occupy. Default 1 MiB. */
+  MAX_BODY_BYTES?: string;
+  /** Milliseconds one statement may run. Default 30 000. */
+  MAX_EXECUTION_MS?: string;
+  /** Bytes one snapshot import may occupy. Default 64 MiB. */
+  MAX_IMPORT_BYTES?: string;
+  /** Milliseconds an idle managed transaction survives. Default 60 000. */
+  TX_IDLE_MS?: string;
 }

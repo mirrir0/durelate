@@ -1,0 +1,29 @@
+diff --git a/surfaces/relate-wasm/src/bindings.rs b/surfaces/relate-wasm/src/bindings.rs
+index b94cadb2..f9553be3 100644
+--- a/surfaces/relate-wasm/src/bindings.rs
++++ b/surfaces/relate-wasm/src/bindings.rs
+@@ -16,12 +16,21 @@ use wasm_bindgen::prelude::*;
+ 
+ use crate::opfs::OpfsVfs;
+ 
++// No timer thread on wasm: the statement deadline (ADR-0692) is polled at the
++// engine's cancellation points, against this clock. `performance.now()` rather
++// than `Date.now()`: a Cloudflare Worker freezes wall-clock time for the
++// duration of a request, so a `Date`-based deadline never advances inside a
++// CPU-bound statement — while the monotonic timer keeps running.
++#[wasm_bindgen(inline_js = "export function relate_now_ms() { return performance.now(); }")]
++extern "C" {
++    #[wasm_bindgen(js_name = relate_now_ms)]
++    fn relate_now_ms() -> f64;
++}
++
+ #[wasm_bindgen(start)]
+ pub fn __start() {
+     console_error_panic_hook::set_once();
+-    // No timer thread on wasm: the statement deadline (ADR-0692) is polled at
+-    // the engine's cancellation points, against this clock.
+-    relate::install_wasm_clock(js_sys::Date::now);
++    relate::install_wasm_clock(relate_now_ms);
+ }
+ 
+ /// Opaque handle to a Relate database with one connection.

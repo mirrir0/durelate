@@ -6,17 +6,28 @@ import * as Effect from "effect/Effect";
  * durelate — arbitrary numbers of durable Relate graphs on Cloudflare.
  *
  *   R2 Bucket      snapshot mirror (bulk bytes)
- *   D1 Database    graph index + snapshot archive (metadata + chunks)
- *   DurableObject  one object per graph; owns the engine and the claim
+ *   D1 Database    tenants, graph index, snapshot archive, control events
+ *   DurableObject  one object per graph; owns the engine, the tokens, the
+ *                  transaction registry and the audit ring
  *   Worker         the control plane: routing, minting, snapshots
+ *
+ * State is the Cloudflare state store (a small Worker the first deploy
+ * bootstraps), so a deploy is reproducible from any machine — including CI,
+ * where nothing but a Cloudflare token exists. `DURELATE_STATE=local` switches
+ * to `.alchemy/state` for a laptop that would rather not bootstrap one.
  */
+
+/** `DURELATE_X` in the shell → `X` in the Worker's bindings. */
+const fromEnv = (binding: string): Record<string, string> => {
+  const value = process.env[`DURELATE_${binding}`];
+  return value ? { [binding]: value } : {};
+};
+
 export default Alchemy.Stack(
   "Durelate",
   {
     providers: Cloudflare.providers(),
-    // Local file state: the prototype does not need a remote state store, and
-    // the R2-backed one needs credentials the deploy token may not carry.
-    state: Alchemy.localState(),
+    state: process.env.DURELATE_STATE === "local" ? Alchemy.localState() : Cloudflare.state(),
   },
   Effect.gen(function* () {
     const bucket = yield* Cloudflare.R2.Bucket("Bucket");
@@ -30,10 +41,17 @@ export default Alchemy.Stack(
         DB: registry,
         SNAPSHOTS: bucket,
         GRAPH: graph,
-        // Optional: enables `GET /graphs` (the index of every graph name).
-        ...(process.env.DURELATE_ADMIN_TOKEN
-          ? { ADMIN_TOKEN: process.env.DURELATE_ADMIN_TOKEN }
-          : {}),
+        // Operator surface: `POST /tenants`, `GET /graphs`, prune. Unset
+        // disables it — which also means no tenant can be created, so a real
+        // deployment sets it.
+        ...fromEnv("ADMIN_TOKEN"),
+        // Caps. Each is a ceiling a data token may narrow, never widen.
+        ...fromEnv("MAX_ROWS"),
+        ...fromEnv("MAX_ENVELOPE_BYTES"),
+        ...fromEnv("MAX_BODY_BYTES"),
+        ...fromEnv("MAX_EXECUTION_MS"),
+        ...fromEnv("MAX_IMPORT_BYTES"),
+        ...fromEnv("TX_IDLE_MS"),
       },
     });
 

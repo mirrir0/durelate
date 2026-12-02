@@ -1,0 +1,24 @@
+diff --git a/surfaces/relate-wasm/src/bindings.rs b/surfaces/relate-wasm/src/bindings.rs
+index 4e55c91f..b94cadb2 100644
+--- a/surfaces/relate-wasm/src/bindings.rs
++++ b/surfaces/relate-wasm/src/bindings.rs
+@@ -156,6 +156,19 @@ impl RelateDb {
+         self.db.checkpoint_if_pending().map_err(to_js_err)
+     }
+ 
++    /// Refuse writes on the auto-commit connection (ADR-0742): a `READ`
++    /// credential's statements that would change the graph or the catalog are
++    /// rejected by the engine's own plan gate, before any work is done. A
++    /// wasm host resolves the mode per request — the credential's, clamped by
++    /// the request's own `accessMode`.
++    pub fn set_access_mode(&mut self, read_only: bool) {
++        self.conn.set_access_mode(if read_only {
++            AccessMode::Read
++        } else {
++            AccessMode::Write
++        });
++    }
++
+     /// Open a managed transaction and return its id (ADR-0237).
+     ///
+     /// `readOnly` refuses writes on the transaction's connection with the

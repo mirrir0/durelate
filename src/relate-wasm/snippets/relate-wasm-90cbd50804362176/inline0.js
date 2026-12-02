@@ -1,0 +1,1 @@
+export function relate_now_ms() { return performance.now(); }
