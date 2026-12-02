@@ -38,6 +38,7 @@ export const RELATE: EngineDescriptor = {
   version: `relate ${ENGINE_VERSION}`,
   snapshotFormat: "DRLI1",
   transactions: true,
+  restore: "in-place",
 };
 
 /** The engine's envelope, as the host's result. */
@@ -77,7 +78,7 @@ export class RelateEngine implements GraphEngine {
     this.#db = db;
     this.#storage = storage;
     this.#id = id;
-    this.#foldedAt = this.storageBytes();
+    this.#foldedAt = this.#bytes();
   }
 
   static async open(storage: ShimStorage, id: string): Promise<RelateEngine> {
@@ -89,7 +90,7 @@ export class RelateEngine implements GraphEngine {
     return this.#db;
   }
 
-  query(statement: string, params: string | null, options: QueryOptions): EngineResult {
+  async query(statement: string, params: string | null, options: QueryOptions): Promise<EngineResult> {
     this.#configure(options);
     try {
       return fromEnvelope(parseEnvelope(this.#db.execute(statement, params)));
@@ -98,7 +99,7 @@ export class RelateEngine implements GraphEngine {
     }
   }
 
-  script(statement: string, params: string | null, options: QueryOptions): EngineResult[] {
+  async script(statement: string, params: string | null, options: QueryOptions): Promise<EngineResult[]> {
     this.#configure(options);
     try {
       const envelopes = this.#db.executeScript(statement, params) as unknown as string[];
@@ -118,33 +119,33 @@ export class RelateEngine implements GraphEngine {
     this.#db.set_access_mode(false);
   }
 
-  txBegin(readOnly: boolean, maxExecutionMs: number): string {
+  async txBegin(readOnly: boolean, maxExecutionMs: number): Promise<string> {
     const id = this.#db.tx_begin(readOnly);
     this.#db.txSetStatementTimeout(id, maxExecutionMs);
     return String(id);
   }
 
-  txQuery(txId: string, statement: string, params: string | null): EngineResult {
+  async txQuery(txId: string, statement: string, params: string | null): Promise<EngineResult> {
     const id = Number(txId);
     return fromEnvelope(parseEnvelope(this.#db.tx_execute(id, statement, params)));
   }
 
-  txCommit(txId: string): EngineResult {
+  async txCommit(txId: string): Promise<EngineResult> {
     return fromEnvelope(parseEnvelope(this.#db.tx_commit(Number(txId))));
   }
 
-  txRollback(txId: string): void {
+  async txRollback(txId: string): Promise<void> {
     this.#db.tx_rollback(Number(txId));
   }
 
-  txCloseAll(): void {
+  async txCloseAll(): Promise<void> {
     this.#db.txCloseAll();
   }
 
-  checkpoint(): void {
+  async checkpoint(): Promise<void> {
     this.#db.checkpoint();
     reclaim(this.#storage.sql, this.#id);
-    this.#foldedAt = this.storageBytes();
+    this.#foldedAt = this.#bytes();
   }
 
   /**
@@ -154,7 +155,11 @@ export class RelateEngine implements GraphEngine {
    * reclaimed, so a store that just folded a WAL can report *more* allocated
    * bytes than before the fold.
    */
-  storageBytes(): number {
+  async storageBytes(): Promise<number> {
+    return this.#bytes();
+  }
+
+  #bytes(): number {
     const live = liveSlots(this.#storage.sql, this.#id);
     if (live.size === 0) return 0;
     const rows = this.#storage.sql
@@ -185,19 +190,19 @@ export class RelateEngine implements GraphEngine {
     return { ...document, shape: "graph" };
   }
 
-  exportImage(): Uint8Array {
+  async exportImage(): Promise<Uint8Array> {
     this.checkpoint();
     return exportImage(this.#storage.sql, this.#id).bytes;
   }
 
-  importImage(bytes: Uint8Array): void {
+  async importImage(bytes: Uint8Array): Promise<void> {
     // The host closes the engine before calling this, so the restored chunks
     // cannot be written over by a handle that still points at the old ones.
     importImage(this.#storage.sql, bytes, (fn) => this.#storage.transactionSync(fn));
     this.#foldedAt = 0;
   }
 
-  close(): void {
+  async close(): Promise<void> {
     try {
       this.#db.txCloseAll();
     } catch {

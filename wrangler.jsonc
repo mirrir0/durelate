@@ -7,8 +7,22 @@
   "name": "durelate-local",
   "main": "src/worker.ts",
   "compatibility_date": "2026-11-02",
+  // PGlite's Emscripten glue resolves its default asset URLs against
+  // `import.meta.url` and sniffs for Node via `process.versions.node`. In a
+  // Worker there is no module URL to resolve against and no Node, so both are
+  // defined away at build time — the same treatment the PGlite docs prescribe
+  // for esbuild. Every asset is passed in explicitly, so the URLs are never
+  // fetched.
+  "define": {
+    "process.versions.node": "undefined",
+    "import.meta.url": "\"file:///pglite/index.js\"",
+    "self.location.href": "\"file:///pglite/index.js\""
+  },
   "rules": [
-    { "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false }
+    { "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false },
+    // PGlite's filesystem bundle (the initdb template) ships as an opaque blob.
+    { "type": "Data", "globs": ["**/*.data"], "fallthrough": false }
+
   ],
   "durable_objects": {
     "bindings": [{ "name": "GRAPH", "class_name": "Graph" }]

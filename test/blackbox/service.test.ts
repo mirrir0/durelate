@@ -332,3 +332,106 @@ describe("a sql graph", () => {
     expect((await run("SELECT 1")).status).toBe(404);
   });
 });
+
+/**
+ * PostgreSQL, over the same wire.
+ *
+ * The third engine and the only one that changed the host: it suspends
+ * mid-statement, so the engine contract is async. Over HTTP that difference
+ * should be invisible — same credentials, same caps, same snapshot archive —
+ * except that Postgres has real transactions and its own error codes.
+ */
+describe("a postgres graph", () => {
+  const pg = { id: "", token: "" };
+
+  const run = async (statement: string, params?: unknown[]): Promise<Response> =>
+    call(
+      `/db/${pg.id}/query/v2`,
+      json("POST", { statement, ...(params ? { parameters: params } : {}) }, pg.token),
+    );
+
+  beforeAll(async () => {
+    const minted = await call("/graphs", json("POST", { name: unique("pg"), engine: "pglite" }, tenantKey));
+    expect(minted.status).toBe(201);
+    const body = (await minted.json()) as Graph & { engine: string };
+    expect(body.engine).toBe("pglite");
+    pg.id = body.id;
+    pg.token = body.token;
+    // The first request boots a real Postgres; the rest of the block reuses it.
+    expect((await run("SELECT 1")).status).toBe(200);
+  }, 120_000);
+
+  it("reports PostgreSQL's own version", async () => {
+    const response = await run("SELECT version() AS v");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { data: { values: unknown[][] } };
+    expect(String(body.data.values[0]![0])).toContain("PostgreSQL 18");
+  });
+
+  it("runs SQL with positional parameters", async () => {
+    expect((await run("CREATE TABLE notes (id serial PRIMARY KEY, body text NOT NULL)")).status).toBe(200);
+    expect((await run("INSERT INTO notes (body) VALUES ($1)", ["hello"])).status).toBe(200);
+    const selected = await run("SELECT id, body FROM notes");
+    const body = (await selected.json()) as { data: { fields: string[]; values: unknown[][] } };
+    expect(body.data.fields).toEqual(["id", "body"]);
+    expect(body.data.values).toEqual([[1, "hello"]]);
+  });
+
+  it("classifies errors by SQLSTATE", async () => {
+    const response = await run("SELECT * FROM nope");
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { errors: Array<{ code: string }> };
+    expect(body.errors[0]!.code).toBe("Postgres.Error.42P01");
+  });
+
+  it("publishes a relational schema and keeps real transactions", async () => {
+    const schema = await call(`/graphs/${pg.id}/schema`, {
+      headers: { authorization: `Bearer ${pg.token}` },
+    });
+    const document = (await schema.json()) as { shape: string; tables: Array<{ name: string }> };
+    expect(document.shape).toBe("relational");
+    expect(document.tables.map((table) => table.name)).toContain("notes");
+
+    const begun = await call(`/db/${pg.id}/query/v2/tx`, json("POST", {}, pg.token));
+    expect(begun.status).toBe(201);
+    const txId = ((await begun.json()) as { transaction: { id: string } }).transaction.id;
+    await call(
+      `/db/${pg.id}/query/v2/tx/${txId}`,
+      json("POST", { statement: "INSERT INTO notes (body) VALUES ($1)", parameters: ["rolled back"] }, pg.token),
+    );
+    const rolled = await call(`/db/${pg.id}/query/v2/tx/${txId}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${pg.token}` },
+    });
+    expect(rolled.status).toBe(202);
+
+    const count = await run("SELECT count(*)::int FROM notes");
+    const body = (await count.json()) as { data: { values: unknown[][] } };
+    expect(body.data.values).toEqual([[1]]);
+  }, 60_000);
+
+  it("archives a PGDATA1 snapshot and restores it", async () => {
+    const exported = await call(`/graphs/${pg.id}/export`, json("POST", {}, pg.token));
+    expect(exported.status).toBe(201);
+    const snapshot = ((await exported.json()) as { snapshot: { id: string; format: string } }).snapshot;
+    expect(snapshot.format).toBe("PGDATA1");
+
+    // A restore cannot land in a live object — see the engine's `restore`
+    // capability — so the host refuses it rather than accepting a call it
+    // cannot honour. The snapshot is still the archive: it is downloadable and
+    // it is what a future "create from snapshot" would read.
+    const restored = await call(`/graphs/${pg.id}/import`, json("POST", { snapshotId: snapshot.id }, pg.token));
+    expect(restored.status).toBe(501);
+
+    const body = (await (await run("SELECT count(*)::int FROM notes")).json()) as {
+      data: { values: unknown[][] };
+    };
+    expect(body.data.values).toEqual([[1]]);
+  }, 120_000);
+
+  it("destroys like any other graph", async () => {
+    const destroyed = await call(`/graphs/${pg.id}`, json("DELETE", undefined, pg.token));
+    expect(destroyed.status).toBe(200);
+    expect((await run("SELECT 1")).status).toBe(404);
+  });
+});

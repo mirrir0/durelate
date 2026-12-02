@@ -296,11 +296,12 @@ export const openapi = (origin: string) => ({
             name: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{1,62}$" },
             engine: {
               type: "string",
-              enum: ["relate", "sqlite"],
+              enum: ["relate", "sqlite", "pglite"],
               default: "relate",
               description:
                 "Fixed at creation: it decides the store's format, the dialect the graph speaks " +
-                "(`cypher` or `sql`) and the snapshot format it exports (`DRLI1` or `SQLITE1`).",
+                "(`cypher`, `sqlite` or `postgres`) and the snapshot format it exports " +
+                "(`DRLI1`, `SQLITE1` or `PGDATA1`).",
             },
           },
         }),
@@ -310,7 +311,7 @@ export const openapi = (origin: string) => ({
             properties: {
               id: { type: "string" },
               name: { type: ["string", "null"] },
-              engine: { type: "string", enum: ["relate", "sqlite"] },
+              engine: { type: "string", enum: ["relate", "sqlite", "pglite"] },
               token: { type: "string" },
               url: { type: "string" },
             },
@@ -568,7 +569,7 @@ export const openapi = (origin: string) => ({
                   },
                   dialect: {
                     type: "string",
-                    enum: ["cypher", "sql"],
+                    enum: ["cypher", "sqlite", "postgres"],
                     description:
                       "Optional assertion. The graph's dialect is fixed by its engine; a mismatch " +
                       "is refused with `Neo.ClientError.Request.Invalid`.",

@@ -1,0 +1,9 @@
+{
+  "pgliteVersion": "0.5.8",
+  "initialMemoryBytes": 67108864,
+  "wasmSha256": "c859dc74820d9d745e3acbc1a47a9bda568abe2bfbddae35a159eaf9b7c46a12",
+  "pgliteCommit": "ae182ff8bd5ba4acb887d6c925d607a1498aa0b5",
+  "postgresCommit": "b133782cd759f08b3aeb263b80a963b39c7b7af1",
+  "builderImage": "electricsql/pglite-builder@sha256:9e75d29ed19d651b393bf9462bbe770405bd3b26e57d3b76001ac844539835e1",
+  "patch": "patches/pglite-64m.patch"
+}

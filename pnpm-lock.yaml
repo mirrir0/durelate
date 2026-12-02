@@ -194,6 +194,9 @@ importers:
       '@effect/platform-node':
         specifier: ^4.1.7
         version: 4.1.7(effect@4.1.7)(redis@6.4.0)
+      '@electric-sql/pglite':
+        specifier: 0.5.8
+        version: 0.5.8
       alchemy:
         specifier: 2.0.0-beta.87
         version: 2.0.0-beta.87(@effect/platform-bun@4.1.7(effect@4.1.7))(@effect/platform-node@4.1.7(effect@4.1.7)(redis@6.4.0))(effect@4.1.7)(vite@8.4.0(@types/node@26.6.11)(esbuild@0.28.2)(yaml@2.9.1))(ws@8.23.1)
@@ -493,6 +496,9 @@ packages:
     resolution: {integrity: sha512-qv+D3+xktP+7vVlUKnNiX5NQhyu0nPtyHgtl/C0xMPrdWodiOZUCtCa6ciY0bjLSTPF1ZUjJLRaGOXxGH0h4Tw==}
     peerDependencies:
       effect: ^4.1.7
+
+  '@electric-sql/pglite@0.5.8':
+    resolution: {integrity: sha512-n9tsbUOhwx2epK1V0ZG9Ar4SHWUju04dhmzZXiSBXwBoleOvIfals33NAaWgagQVAL4Rbvx/Ptsu3P+pA09f6Q==}
 
   '@emnapi/runtime@1.11.3':
     resolution: {integrity: sha512-Xz4Tpyki7XyrpbUK1jR1AhdAdaXyhhY4lZ3neLodmhpuWfy2PAQN5B46sAiU4liOXGLkHypn/qU+jvfWSCYYLA==}
@@ -2375,6 +2381,8 @@ snapshots:
     dependencies:
       '@cloudflare/workers-types': 5.20261129.1
       effect: 4.1.7
+
+  '@electric-sql/pglite@0.5.8': {}
 
   '@emnapi/runtime@1.11.3':
     dependencies:

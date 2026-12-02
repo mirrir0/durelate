@@ -5,24 +5,21 @@
  * the queue and the wire. An *engine* owns a query language and the bytes it
  * stores them in. This file is the only thing the host knows about one.
  *
- * The contract is deliberately **synchronous**, and that is the load-bearing
- * decision. A Durable Object's storage is synchronous (`ctx.storage.sql`), a
- * request must not interleave with itself while a statement runs, and every
- * engine hosted so far (Relate's wasm build, the object's own SQLite) is a
- * synchronous library. An engine that needs to `await` mid-query cannot be
- * hosted here — it needs its own Worker in front of an execution context the
- * runtime can terminate, because there is no way to keep a DO's single-writer
- * guarantee across a suspension point.
+ * The contract is **asynchronous**, and the queue is what makes that safe. An
+ * engine may suspend mid-statement — PGlite's filesystem callbacks are promises,
+ * so it does — and the host guarantees it will not interleave another engine
+ * operation while it is suspended: every engine call runs on the object's one
+ * queue. Single-writer is the queue's job, not the engine's.
  *
  * Adding an engine is therefore: implement this interface, register its
  * descriptor, and let the registry name it. Nothing above this line changes.
  */
 
 /** What the wire accepts. One dialect per engine, for now. */
-export type Dialect = "cypher" | "sql";
+export type Dialect = "cypher" | "sqlite" | "postgres";
 
 /** The registry's `engine` column. Stable strings: they are in the API. */
-export type EngineKind = "relate" | "sqlite";
+export type EngineKind = "relate" | "sqlite" | "pglite";
 
 export interface EngineDescriptor {
   kind: EngineKind;
@@ -42,6 +39,15 @@ export interface EngineDescriptor {
    * `501` for a graph that does not have it.
    */
   transactions: boolean;
+  /**
+   * How a restore lands.
+   *
+   * `in-place` replaces the engine's own tables and is usable immediately.
+   * `restart` cannot be: PGlite's wasm memory is not released by `close`, and a
+   * second 64 MiB instance does not fit in the object, so the restored cluster
+   * is loaded by the next isolate and the host restarts the object.
+   */
+  restore: "in-place" | "restart";
 }
 
 export interface EngineError {
@@ -99,46 +105,46 @@ export interface GraphEngine {
   readonly descriptor: EngineDescriptor;
 
   /** One statement. */
-  query(statement: string, params: string | null, options: QueryOptions): EngineResult;
+  query(statement: string, params: string | null, options: QueryOptions): Promise<EngineResult>;
 
   /** A semicolon-separated script, one result per statement. */
-  script(statement: string, params: string | null, options: QueryOptions): EngineResult[];
+  script(statement: string, params: string | null, options: QueryOptions): Promise<EngineResult[]>;
 
   /** Open a managed transaction; returns the engine's own handle. */
-  txBegin(readOnly: boolean, maxExecutionMs: number): string;
-  txQuery(txId: string, statement: string, params: string | null): EngineResult;
+  txBegin(readOnly: boolean, maxExecutionMs: number): Promise<string>;
+  txQuery(txId: string, statement: string, params: string | null): Promise<EngineResult>;
   /** Commit; the engine's own envelope, so its bookmark survives. */
-  txCommit(txId: string): EngineResult;
-  txRollback(txId: string): void;
-  txCloseAll(): void;
+  txCommit(txId: string): Promise<EngineResult>;
+  txRollback(txId: string): Promise<void>;
+  txCloseAll(): Promise<void>;
 
   /**
    * Fold whatever the engine defers. A no-op is a valid answer: the SQL
    * engine's writes are already durable when `exec` returns.
    */
-  checkpoint(): void;
+  checkpoint(): Promise<void>;
 
   /** Bytes the engine's store occupies. Drives `/info` and the fold trigger. */
-  storageBytes(): number;
+  storageBytes(): Promise<number>;
 
   /** The engine's own schema, as a versioned document. */
   schema(options: { graph: string; counts: boolean }): Promise<SourceDocumentBase & Record<string, unknown>>;
 
   /** The engine's own snapshot body. Opaque to the host; tagged by format. */
-  exportImage(): Uint8Array;
+  exportImage(): Promise<Uint8Array>;
 
   /**
    * Replace the store with a snapshot body. The host has already closed the
    * engine and cleared its transaction registry, so this may assume no reader.
    */
-  importImage(bytes: Uint8Array): void;
+  importImage(bytes: Uint8Array): Promise<void>;
 
   /** Drop every handle. The host may then delete the underlying storage. */
-  close(): void;
+  close(): Promise<void>;
 }
 
 /** Every engine the host can open, by registry name. */
-export const ENGINE_KINDS: readonly EngineKind[] = ["relate", "sqlite"];
+export const ENGINE_KINDS: readonly EngineKind[] = ["relate", "sqlite", "pglite"];
 
 export const isEngineKind = (value: unknown): value is EngineKind =>
   typeof value === "string" && (ENGINE_KINDS as readonly string[]).includes(value);
@@ -147,4 +153,5 @@ export const isEngineKind = (value: unknown): value is EngineKind =>
 export const DEFAULT_ENGINE: EngineKind = "relate";
 
 /** The dialect a kind speaks, without opening it. */
-export const dialectOf = (kind: EngineKind): Dialect => (kind === "sqlite" ? "sql" : "cypher");
+export const dialectOf = (kind: EngineKind): Dialect =>
+  kind === "sqlite" ? "sqlite" : kind === "pglite" ? "postgres" : "cypher";

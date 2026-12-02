@@ -37,6 +37,28 @@ export default Alchemy.Stack(
     const api = yield* Cloudflare.Worker("Api", {
       main: "./src/worker.ts",
       compatibility: { date: "2026-11-02" },
+      // The engine assets are binary: PGlite's wasm, its filesystem bundle and
+      // the blank cluster. They ship as their own modules, exactly as the
+      // wrangler `rules` declare them for `dev`.
+      rules: [
+        { type: "CompiledWasm", globs: ["**/*.wasm"] },
+        { type: "Data", globs: ["**/*.data"] },
+      ],
+      // PGlite's Emscripten glue resolves its default asset URLs against
+      // `import.meta.url` and sniffs for Node via `process.versions.node`.
+      // Neither exists in a Worker, and every asset is passed explicitly, so
+      // both are defined away — the treatment the PGlite docs prescribe.
+      build: {
+        input: {
+          transform: {
+            define: {
+              "process.versions.node": "undefined",
+              "import.meta.url": '"file:///pglite/index.js"',
+              "self.location.href": '"file:///pglite/index.js"',
+            },
+          },
+        },
+      },
       env: {
         DB: registry,
         SNAPSHOTS: bucket,

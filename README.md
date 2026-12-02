@@ -44,9 +44,9 @@ Worker (control plane)            Durable Object (one per graph)
 
 The host is engine-agnostic: identity, credentials, caps, audit, snapshots and
 the wire are the same for every engine. An engine owns a dialect and the bytes
-it stores it in. Two ship — Relate (Cypher) and the object's own SQLite (SQL) —
-and `docs/ENGINES.md` is the contract, the capability matrix, and the measured
-reason PGlite cannot be a third one yet.
+it stores it in. Three ship — Relate (Cypher), the object's own SQLite, and
+**PostgreSQL 18 compiled to wasm** (`pglite`) — and `docs/ENGINES.md` is the
+contract, the capability matrix, and how each one is stored.
 
 ## Why it is built this way
 
@@ -249,7 +249,7 @@ as `declared: false` element types — addressable, with nothing guessed.
 | `POST /tenants` | operator | Create a tenant; the key is shown once. |
 | `GET /tenants` | operator | List tenants. |
 | `DELETE /tenants/:id` | operator | Delete a tenant (`?force` with graphs). |
-| `POST /graphs` | tenant | Mint a graph. `{name?, engine?}` → `{id, name, engine, token}`. |
+| `POST /graphs` | tenant | Mint a graph. `{name?, engine?: "relate" \| "sqlite" \| "pglite"}` → `{id, name, engine, token}`. |
 | `GET /graphs` | tenant | This tenant's graphs (operator: every graph). |
 | `GET /graphs/:id` | owner, data | Size, readiness, token and transaction counts. |
 | `PATCH /graphs/:id` | owner | Rename. Nothing in storage moves. |
@@ -262,7 +262,7 @@ as `declared: false` element types — addressable, with nothing guessed.
 | `GET /graphs/:id/events` | owner | Control-plane events from D1. |
 | `POST /graphs/:id/checkpoint` | owner | Fold the WAL now. |
 | `POST /graphs/:id/export` | owner | Snapshot to D1 + R2 → record. |
-| `POST /graphs/:id/import` | owner | `{snapshotId}` → restore, archiving the pre-image. |
+| `POST /graphs/:id/import` | owner | `{snapshotId}` → restore, archiving the pre-image (`501` for `pglite`). |
 | `GET /graphs/:id/snapshots` | owner | Snapshot history. |
 | `GET /graphs/:id/snapshots/:sid` | owner | Download an image (`x-durelate-sha256`). |
 | `DELETE /graphs/:id/snapshots/:sid` | owner | Purge a snapshot. |
@@ -384,7 +384,7 @@ The tests are three layers, each proving something the others cannot:
 |---|---|---|
 | `pnpm test:unit` | bun | the pure parts: the graph-type parser, ids/tokens, caps, the v2 translation, audit hashing, the schema document |
 | `pnpm test:workerd` | workerd, in-process | the real object: shim, catalog, image round-trip, schema derivation, tokens, transactions, timeout, audit — real DO SQLite and the real wasm |
-| `pnpm test:blackbox` | against a URL | the wire: mint → query → schema → caps → tx → export/import → delete, as a client sees it, for both engines. The statement-timeout case lives in the workerd layer only: it is the one behaviour that differs between a local runtime and a deployed Worker (see the limits). |
+| `pnpm test:blackbox` | against a URL | the wire: mint → query → schema → caps → tx → export/import → delete, as a client sees it, for all three engines. The statement-timeout case lives in the workerd layer only: it is the one behaviour that differs between a local runtime and a deployed Worker (see the limits). |
 
 `pnpm test:blackbox` needs a running stack (`pnpm dev`, or `DURELATE_URL`).
 
@@ -436,7 +436,11 @@ re-applying the patches, reading a contract failure, and what to do about it —
 
 ## Known limits
 
-- **Capabilities differ by engine, and the wire says so.** A `sqlite` graph has
+- **Capabilities differ by engine, and the wire says so.** A `pglite` graph
+  cannot restore in place: its wasm memory is not released by `close()`, and two
+  64 MiB instances do not fit in a 128 MB object, so the host answers `501` and
+  the snapshot stays an archive. Its cold boot is ~1–4 s (a real Postgres
+  starting), and it holds one instance per object. A `sqlite` graph has
   no managed transactions: `state.storage.sql` refuses `BEGIN`/`SAVEPOINT` and
   offers only a synchronous callback, which cannot stay open across two HTTP
   requests. It answers `501` rather than pretending. Its read-only credentials

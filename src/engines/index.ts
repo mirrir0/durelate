@@ -6,6 +6,7 @@
  * beside it; nothing in `graph-do.ts` learns its name.
  */
 
+import { PgliteEngine } from "./pglite.ts";
 import { RelateEngine } from "./relate.ts";
 import { SqliteEngine } from "./sqlite.ts";
 import type { EngineKind, GraphEngine } from "./types.ts";
@@ -33,9 +34,12 @@ export async function openEngine(
       return await RelateEngine.open(storage as never, id);
     case "sqlite":
       return new SqliteEngine(storage);
+    case "pglite":
+      return await PgliteEngine.open(storage as never, id);
   }
 }
 
+export { PgliteEngine } from "./pglite.ts";
 export { RelateEngine } from "./relate.ts";
 export { SqliteEngine } from "./sqlite.ts";
 export * from "./types.ts";

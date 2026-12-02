@@ -448,7 +448,7 @@ async function createGraph(request: Request, env: Env): Promise<Response> {
   // it is fixed at creation. `relate` is the default: it is what every graph
   // created before the host had a second engine already is.
   if (body.engine !== undefined && !isEngineKind(body.engine)) {
-    return fail(400, Codes.invalidRequest, "engine must be one of relate, sqlite");
+    return fail(400, Codes.invalidRequest, "engine must be one of relate, sqlite, pglite");
   }
   const engine = (body.engine as string | undefined) ?? DEFAULT_ENGINE;
 

@@ -156,7 +156,7 @@ export class Graph extends DurableObject<Env> {
       // the graph speaks and the snapshot it exports, so changing it later is a
       // new graph, not an update.
       if (engine !== undefined && !isEngineKind(engine)) {
-        return fail(400, Codes.invalidRequest, "engine must be one of relate, sqlite");
+        return fail(400, Codes.invalidRequest, "engine must be one of relate, sqlite, pglite");
       }
       const recorded = await this.ctx.storage.get<EngineKind>(ENGINE_KEY);
       if (recorded && engine !== undefined && recorded !== engine) {
@@ -186,7 +186,7 @@ export class Graph extends DurableObject<Env> {
       // the object.
       if (isWasmTrap(error)) {
         this.#engine = undefined;
-        this.ctx.abort("relate engine trapped");
+        this.ctx.abort(`${this.#engineKind ?? "graph"} engine trapped`);
         return fail(500, Codes.internal, "the graph engine trapped; the object is restarting");
       }
       return fail(500, Codes.internal, String((error as Error)?.message ?? error));
@@ -352,8 +352,8 @@ export class Graph extends DurableObject<Env> {
     let results: EngineResult[];
     try {
       results = script
-        ? engine.script(statement, params, options)
-        : [engine.query(statement, params, options)];
+        ? await engine.script(statement, params, options)
+        : [await engine.query(statement, params, options)];
     } catch (error) {
       // A bad `params` shape is the client's, not the graph's.
       return fail(400, Codes.invalidRequest, String((error as Error)?.message ?? error));
@@ -408,9 +408,9 @@ export class Graph extends DurableObject<Env> {
 
   async #checkpoint(): Promise<Response> {
     const engine = await this.#openEngine();
-    const before = engine.storageBytes();
-    engine.checkpoint();
-    this.#foldedAt = engine.storageBytes();
+    const before = await engine.storageBytes();
+    await engine.checkpoint();
+    this.#foldedAt = await engine.storageBytes();
     return json({
       id: this.#name,
       before,
@@ -429,7 +429,7 @@ export class Graph extends DurableObject<Env> {
    */
   async #export(): Promise<Response> {
     const engine = await this.#openEngine();
-    const bytes = engine.exportImage();
+    const bytes = await engine.exportImage();
     return new Response(bytes as unknown as BodyInit, {
       headers: {
         "content-type": "application/octet-stream",
@@ -451,20 +451,30 @@ export class Graph extends DurableObject<Env> {
     // to every query, so no request can be holding the handle we drop.
     const engine = await this.#openEngine();
     const format = engine.descriptor.snapshotFormat;
-    engine.close();
+    if (engine.descriptor.restore === "restart") {
+      return fail(
+        501,
+        Codes.txUnsupported,
+        `the ${engine.descriptor.kind} engine cannot restore in place: its wasm memory is not ` +
+          `released by close, and a second instance does not fit in the object. Export the ` +
+          `snapshot and load it into a new graph`,
+      );
+    }
+    await engine.close();
     this.#engine = undefined;
     this.#txs.clear();
     try {
-      engine.importImage(bytes);
+      await engine.importImage(bytes);
     } catch (error) {
       return fail(400, Codes.invalidRequest, String((error as Error)?.message ?? error));
     }
     this.#foldedAt = 0;
+
     return json({ id: this.#name, restored: bytes.length, format });
   }
 
   async #wipe(): Promise<Response> {
-    this.#engine?.close();
+    await this.#engine?.close();
     this.#engine = undefined;
     this.#txs.clear();
 
@@ -595,7 +605,7 @@ export class Graph extends DurableObject<Env> {
     } | null;
     const statement = typeof body?.statement === "string" ? body.statement : body?.cypher;
 
-    this.#sweepTransactions();
+    await this.#sweepTransactions();
     if (this.#txs.size >= TX_MAX_OPEN) {
       return fail(
         429,
@@ -622,7 +632,7 @@ export class Graph extends DurableObject<Env> {
     }
     let engineTx: string;
     try {
-      engineTx = engine.txBegin(mode === "read", budget.maxExecutionMs);
+      engineTx = await engine.txBegin(mode === "read", budget.maxExecutionMs);
     } catch (error) {
       return fail(500, Codes.internal, String((error as Error)?.message ?? error));
     }
@@ -643,9 +653,9 @@ export class Graph extends DurableObject<Env> {
     // statement that fails rolls the fresh transaction back rather than
     // leaking a pin.
     if (typeof statement === "string" && statement.trim() !== "") {
-      const result = this.#txExecute(entry, statement, body?.params);
+      const result = await this.#txExecute(entry, statement, body?.params);
       if (result.error) {
-        engine.txRollback(engineTx);
+        await engine.txRollback(engineTx);
         this.#txs.delete(entry.id);
         await this.#audit(principal, mode, statement, body?.params, 0, 0, result.error.code);
         // The transaction is gone: a failing begin statement rolls the fresh
@@ -661,7 +671,7 @@ export class Graph extends DurableObject<Env> {
   }
 
   async #txRun(id: string, request: Request, principal: Principal): Promise<Response> {
-    this.#sweepTransactions();
+    await this.#sweepTransactions();
     const entry = this.#txs.get(id);
     if (!entry) return fail(404, Codes.txNotFound, `no open transaction ${id}`);
 
@@ -691,7 +701,7 @@ export class Graph extends DurableObject<Env> {
     );
     entry.max_execution_ms = budget.maxExecutionMs;
 
-    const result = this.#txExecute(entry, statement, body.params);
+    const result = await this.#txExecute(entry, statement, body.params);
     await this.#audit(principal, entry.mode, statement, body.params, result.rows.length, result.elapsed_ms ?? 0, result.error?.code ?? null);
 
     if (result.error) {
@@ -704,11 +714,11 @@ export class Graph extends DurableObject<Env> {
   }
 
   async #txCommit(id: string, request: Request, principal: Principal): Promise<Response> {
-    this.#sweepTransactions();
+    await this.#sweepTransactions();
     const entry = this.#txs.get(id);
     if (!entry) return fail(404, Codes.txNotFound, `no open transaction ${id}`);
     if (entry.failed) {
-      this.#closeTransaction(entry);
+      await this.#closeTransaction(entry);
       return fail(400, Codes.txFailed, `transaction ${id} has failed; roll it back`);
     }
 
@@ -728,37 +738,37 @@ export class Graph extends DurableObject<Env> {
         typeof body.maxExecutionMs === "number" ? body.maxExecutionMs : undefined,
       );
       entry.max_execution_ms = budget.maxExecutionMs;
-      const result = this.#txExecute(entry, statement, body.params);
+      const result = await this.#txExecute(entry, statement, body.params);
       if (result.error) {
-        this.#closeTransaction(entry);
+        await this.#closeTransaction(entry);
         await this.#audit(principal, entry.mode, statement, body.params, 0, result.elapsed_ms ?? 0, result.error.code);
         return json(this.#errorEnvelope(result), 400);
       }
       await this.#audit(principal, entry.mode, statement, body.params, result.rows.length, result.elapsed_ms ?? 0, null);
-      const committed = engine.txCommit(entry.engineTx);
+      const committed = await engine.txCommit(entry.engineTx);
       this.#txs.delete(id);
       if (committed.error) return json(this.#errorEnvelope(committed), 400);
       return json({ data: this.#v2Data(result), bookmark: committed.bookmark ?? null });
     }
 
-    const committed = engine.txCommit(entry.engineTx);
+    const committed = await engine.txCommit(entry.engineTx);
     this.#txs.delete(id);
     if (committed.error) return json(this.#errorEnvelope(committed), 400);
     return json({ bookmark: committed.bookmark ?? null });
   }
 
   async #txRollback(id: string): Promise<Response> {
-    this.#sweepTransactions();
+    await this.#sweepTransactions();
     const entry = this.#txs.get(id);
     if (!entry) return fail(404, Codes.txNotFound, `no open transaction ${id}`);
-    this.#closeTransaction(entry);
+    await this.#closeTransaction(entry);
     return json({ id, rolled_back: true }, 202);
   }
 
-  #txExecute(entry: TxEntry, statement: string, params: unknown): EngineResult {
+  async #txExecute(entry: TxEntry, statement: string, params: unknown): Promise<EngineResult> {
     const engine = this.#engine;
     if (!engine) throw new Error("durelate: transaction without an engine");
-    const result = engine.txQuery(
+    const result = await engine.txQuery(
       entry.engineTx,
       statement,
       params && typeof params === "object" ? JSON.stringify(params) : null,
@@ -767,15 +777,15 @@ export class Graph extends DurableObject<Env> {
     return result;
   }
 
-  #closeTransaction(entry: TxEntry): void {
+  async #closeTransaction(entry: TxEntry): Promise<void> {
     this.#txs.delete(entry.id);
-    this.#engine?.txRollback(entry.engineTx);
+    await this.#engine?.txRollback(entry.engineTx);
   }
 
-  #sweepTransactions(): void {
+  async #sweepTransactions(): Promise<void> {
     const cutoff = Date.now() - this.#idleMs;
     for (const entry of [...this.#txs.values()]) {
-      if (entry.last_used < cutoff) this.#closeTransaction(entry);
+      if (entry.last_used < cutoff) await this.#closeTransaction(entry);
     }
   }
 
@@ -915,7 +925,7 @@ export class Graph extends DurableObject<Env> {
     if (this.#engine) return this.#engine;
     const engine = await openEngine(await this.#kind(), this.ctx.storage as never, this.#name);
     this.#engine = engine;
-    this.#foldedAt = engine.storageBytes();
+    this.#foldedAt = await engine.storageBytes();
     return engine;
   }
 
@@ -931,17 +941,17 @@ export class Graph extends DurableObject<Env> {
    * engine that defers nothing (SQLite) answers immediately.
    */
   async #maybeFold(engine: GraphEngine): Promise<void> {
-    const bytes = engine.storageBytes();
+    const bytes = await engine.storageBytes();
     if (bytes - this.#foldedAt >= CHECKPOINT_GROWTH_BYTES) {
-      this.#fold(engine);
+      await this.#fold(engine);
       return;
     }
     if (bytes > this.#foldedAt) await this.#armFold();
   }
 
-  #fold(engine: GraphEngine): void {
-    engine.checkpoint();
-    this.#foldedAt = engine.storageBytes();
+  async #fold(engine: GraphEngine): Promise<void> {
+    await engine.checkpoint();
+    this.#foldedAt = await engine.storageBytes();
   }
 
   /** Ask for a fold after the interval, unless one is already scheduled. */
@@ -957,14 +967,17 @@ export class Graph extends DurableObject<Env> {
    * transactions, and re-arms only if there is still something to do.
    */
   async alarm(): Promise<void> {
+    // A restore is complete only once this object is gone: the next request
+    // must build its engine from the restored bytes, and two PGlite instances
+    // do not fit in one object's memory.
     await this.#serialize(async () => {
-      this.#sweepTransactions();
+      await this.#sweepTransactions();
       const engine = this.#engine;
       if (!engine) return;
-      if (engine.storageBytes() > this.#foldedAt) {
-        this.#fold(engine);
+      if ((await engine.storageBytes()) > this.#foldedAt) {
+        await this.#fold(engine);
       }
-      if (engine.storageBytes() > this.#foldedAt) await this.#armFold();
+      if ((await engine.storageBytes()) > this.#foldedAt) await this.#armFold();
     });
   }
 

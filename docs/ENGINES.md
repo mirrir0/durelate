@@ -4,17 +4,19 @@ durelate is a host. It owns identity, credentials, caps, audit, snapshots, the
 queue, and the wire. An **engine** owns a query language and the bytes it stores
 them in. Two ship today:
 
-| | `relate` | `sqlite` |
-|---|---|---|
-| dialect | `cypher` | `sql` |
-| what it is | Relate's wasm build, vendored and patched | the Durable Object's own SQLite |
-| storage | `opfs://<id>` through the OPFS shim, chunked into `ctx.storage.sql` | `ctx.storage.sql` directly |
-| snapshot | `DRLI1` | `SQLITE1` (structured dump: DDL + rows) |
-| schema shape | `graph` — element types, labels, constraints | `relational` — tables, columns, indexes, keys |
-| managed transactions | yes | **no** (see below) |
-| parameters | named (`{"n": 1}`) | positional (`[1]`) |
-| fold | WAL checkpoint + slot reclaim | nothing to fold |
-| bundle cost | 8.2 MB wasm (3.1 MB gzip) | none |
+| | `relate` | `sqlite` | `pglite` |
+|---|---|---|---|
+| dialect | `cypher` | `sqlite` | `postgres` |
+| what it is | Relate's wasm build, vendored and patched | the Durable Object's own SQLite | PostgreSQL 18 compiled to wasm, in the object |
+| storage | `opfs://<id>` through the OPFS shim, chunked into `ctx.storage.sql` | `ctx.storage.sql` directly | a POSIX filesystem in `ctx.storage.sql`, 8 KiB pages |
+| snapshot | `DRLI1` | `SQLITE1` (structured dump: DDL + rows) | `PGDATA1` (gzipped `PGFS1`: a header per file, then its bytes) |
+| schema shape | `graph` — element types, labels, constraints | `relational` — tables, columns, indexes, keys | `relational`, from `information_schema` |
+| managed transactions | yes | **no** (see below) | yes — real `BEGIN`/`COMMIT` |
+| restore in place | yes | yes | **no** (see below) |
+| parameters | named (`{"n": 1}`) | positional (`[1]`) | positional (`[1]`, `$1` in the SQL) |
+| fold | WAL checkpoint + slot reclaim | nothing to fold | `CHECKPOINT` |
+| bundle cost | 8.2 MB wasm (3.1 MB gzip) | none | 10.1 MB wasm + 4.5 MB seed + 0.4 MB initdb (compressed: ~7 MB) |
+| cold boot | ~200 ms | instant | ~1–4 s |
 
 The default is `relate`, which is what every graph created before the host had
 a second engine already is. The engine is fixed at creation: it decides the
@@ -53,6 +55,14 @@ descriptor = { kind, dialect, version, snapshotFormat, transactions }
 request returns, which a callback scope cannot do. The host answers `501` and
 says so, instead of accepting the call and quietly making it non-atomic.
 
+`restore: "restart"` is the same kind of declaration. PGlite's wasm memory is
+not released by `close()`, and two 64 MiB instances do not fit in a 128 MB
+object, so a restored cluster cannot be loaded beside a running one. The host
+answers `501` for an in-place restore and the snapshot stays an archive — it is
+downloadable, and it is what a future "create a graph from a snapshot" would
+read. Relate and SQLite restore in place, because their storage is the object's
+own tables and needs no second engine.
+
 ## What the host guarantees an engine
 
 - **One writer.** Every engine call runs on the object's queue, so an import
@@ -78,64 +88,75 @@ says so, instead of accepting the call and quietly making it non-atomic.
 
 Nothing in `graph-do.ts` learns the engine's name.
 
-## PGlite: measured, and not hostable today
+## PGlite: how it runs here
 
-PGlite was the obvious second engine: Postgres compiled to wasm, in-process,
-single-threaded — the same shape as Relate. It does not run in a Worker, and the
-reason is not storage.
+PostgreSQL 18.3, compiled to wasm, executing SQL inside the Durable Object. Three
+things had to be true, and none of them is storage:
 
-```
-CompileError: WebAssembly.Module(): Wasm code generation disallowed by embedder
-  at convertJsFunctionToWasm (pglite.js)
-  at addFunction
-  at onRuntimeInitialized
-```
+1. **Emscripten's runtime code generation is precompiled.** Workers forbid
+   `new WebAssembly.Module`, and Emscripten's `addFunction` uses exactly that to
+   wrap a JS callback as a wasm table entry — PGlite calls it while
+   initialising, so it aborted before running a statement. Only *compilation* is
+   forbidden; instantiation is not. `scripts/pglite-callbacks.mjs` compiles the
+   two trampolines at build time, and `installCallbacks` instantiates one per
+   callback in a `preRun` hook. This is the same trick
+   [postgres-please](https://github.com/southpolesteve/postgres-please) uses, and
+   that repository is what proved it works.
 
-Emscripten's `addFunction` falls back to `convertJsFunctionToWasm`, which builds
-a **new wasm module at runtime** (`new WebAssembly.Module(bytes)`) to wrap a JS
-function as a table entry. PGlite does this during initialisation. workerd
-forbids runtime wasm compilation, so the engine cannot start — before any
-statement runs, before storage is touched.
+2. **`initdb` runs at build time.** It execs `postgres -V` to check versions, and
+   a Worker has no processes to exec. `scripts/pglite-seed.mjs` initialises a
+   blank cluster in Node and ships it as a gzipped image; the object restores it
+   on first open.
 
-Two things are worth recording, because they are the parts people assume are
-hard and they are not:
+3. **The engine is built for a smaller heap.** Stock PGlite imports a memory of
+   at least 128 MiB, which is the whole object. The vendored build asks for
+   64 MiB — `src/pglite-wasm/manifest.json` pins the source commits, the builder
+   image and the checksum.
 
-- **The storage side would have worked.** PGlite's OPFS-AHP filesystem is a pool
-  of `createSyncAccessHandle`s plus a state file, using the six synchronous
-  methods (`read`, `write`, `truncate`, `flush`, `getSize`, `close`). That is
-  precisely what `src/opfs-shim.ts` already implements for Relate's `opfs://`
-  store, because both engines are "fully synchronous wasm that cannot await
-  during a query" and both therefore need a synchronous file layer over
-  `ctx.storage.sql`. The shim would have needed directory iteration, not a
-  rewrite.
-- **The bundle would have fit, barely.** `pglite.wasm` is 3.4 MB gzipped,
-  `initdb.wasm` 0.13 MB, `pglite.data` 1.85 MB: 5.4 MB against Relate's 3.1 MB,
-  inside the 10 MB compressed script limit — but with no room for much else,
-  which argues for one Worker per engine family rather than both in one script.
+The filesystem is `src/engines/pglite-fs.ts`: a POSIX surface over two tables
+(`pglite_files`, `pglite_pages`, 8 KiB pages) implementing PGlite's
+`BaseFilesystem`. Pages rather than whole files because Postgres writes WAL in
+8 KiB records and fsyncs constantly.
 
-Escape hatches, in order of cost:
+Two things about that surface are worth knowing, because they cost real time:
 
-1. **Precompile the trampolines.** Only *compilation* is forbidden; runtime
-   *instantiation* is allowed. `convertJsFunctionToWasm` builds a fixed
-   byte sequence per signature, so the stubs could be compiled at build time and
-   instantiated per JS function (`new WebAssembly.Instance(stub, { e: { f: fn } })`).
-   That is a patch to minified Emscripten glue, on every PGlite upgrade — a
-   different risk class from the four Rust patches in `patches/`, and it would
-   need its own verifier.
-2. **Run it somewhere with a full wasm runtime** — a Container, or a Worker
-   Loader sandbox. That costs the synchronous storage model: a sandbox cannot
-   reach `ctx.storage.sql`, so every statement becomes export → run → import.
+- **A filesystem error must carry a numeric `code`.** PGlite's mount wrapper
+  does `throw s.code ? new ErrnoError(s.code) : s`, and `ErrnoError` stores its
+  argument in `.errno` untouched. A string name leaves `errno: "ENOENT"`, which
+  Emscripten's syscall layer does not recognise, so an ordinary missing file —
+  Postgres probing for a WAL segment that does not exist yet — escapes as a
+  fatal error.
+- **The root inode is the mount point.** `clear()` recreates `/` immediately; a
+  filesystem with no root is one Postgres cannot open its data directory in.
 
-Until one of those lands, a `sql` graph is SQLite — which needs no bundle, no
-cold start beyond the object's own, and no patch.
+### The memory ceiling is the design constraint
 
-## The limit that applies to both
+A blank cluster is ~40 MB of files and the wasm module asks for 64 MiB, against
+128 MB per object. So the cluster is never materialised whole:
+
+- the seed and every restore are read **one record at a time** straight into the
+  filesystem (`restoreFromStream`), not unpacked as a tarball;
+- a restore cannot happen beside a running engine, hence `restore: "restart"`;
+- one PGlite instance per object, and therefore per isolate.
+
+Measured: first boot 3.7 s on a deployed Worker, warm queries in the tens of
+milliseconds, and a 40 MB cluster export in ~11 s (which is the gzip).
+
+### What is not here
+
+No extensions (PGlite's build has no arbitrary `CREATE EXTENSION`), no
+`pg_dump`/`pg_restore` streaming, and no restore-in-place. The TCP wire protocol
+is not implemented — durelate's own HTTP wire is the interface, the same as for
+the other two engines.
+
+## The limit that applies to all three
 
 A statement budget is enforced inline, at the engine's cancellation points,
 against a host clock. On Cloudflare **time is frozen for the duration of a
 request**, so neither `Date.now()` nor `performance.now()` advances inside a
 CPU-bound statement: a 1 ms budget on a million-row query cancels in 48 ms in
 `workerd` under test and runs to completion on a deployed Worker. The real bound
-there is the platform's CPU limit, which resets the isolate. See the README's
-limits; the honest fix is an execution context the runtime can terminate, which
-is the same trade as PGlite's escape hatch 2.
+there is the platform's CPU limit, which resets the isolate. Postgres has the
+same problem from the other side: its own `statement_timeout` also needs a clock,
+so a runaway SQL statement has no in-process bound either. See the README's
+limits; the honest fix is an execution context the runtime can terminate.

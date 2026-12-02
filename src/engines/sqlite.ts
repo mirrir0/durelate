@@ -62,12 +62,13 @@ const isInternal = (name: string): boolean =>
 
 export const SQLITE: EngineDescriptor = {
   kind: "sqlite",
-  dialect: "sql",
+  dialect: "sqlite",
   version: "sqlite (durable object storage)",
   snapshotFormat: "SQLITE1",
   // `state.storage.sql` refuses `BEGIN`/`SAVEPOINT`; the only transactional
   // API is a synchronous callback, which cannot span two HTTP requests.
   transactions: false,
+  restore: "in-place",
 };
 
 const WRITE_KEYWORD =
@@ -203,13 +204,13 @@ export class SqliteEngine implements GraphEngine {
     this.#transactionSync = (fn) => storage.transactionSync(fn);
   }
 
-  query(statement: string, params: string | null, options: QueryOptions): EngineResult {
+  async query(statement: string, params: string | null, options: QueryOptions): Promise<EngineResult> {
     const bindings = this.#bindings(params);
     if (options.readOnly === true) return this.#readOnly(statement, bindings);
     return this.#run(statement, bindings);
   }
 
-  script(statement: string, params: string | null, options: QueryOptions): EngineResult[] {
+  async script(statement: string, params: string | null, options: QueryOptions): Promise<EngineResult[]> {
     const bindings = this.#bindings(params);
     const statements = splitStatements(statement);
     return statements.map((one) =>
@@ -310,28 +311,28 @@ export class SqliteEngine implements GraphEngine {
     throw new Error("the sqlite engine has no managed transactions");
   }
 
-  txBegin(_readOnly: boolean, _maxExecutionMs: number): string {
+  async txBegin(_readOnly: boolean, _maxExecutionMs: number): Promise<string> {
     return this.#noTransactions();
   }
 
-  txQuery(_txId: string, _statement: string, _params: string | null): EngineResult {
+  async txQuery(_txId: string, _statement: string, _params: string | null): Promise<EngineResult> {
     return this.#noTransactions();
   }
 
-  txCommit(_txId: string): EngineResult {
+  async txCommit(_txId: string): Promise<EngineResult> {
     return this.#noTransactions();
   }
 
-  txRollback(_txId: string): void {
+  async txRollback(_txId: string): Promise<void> {
     this.#noTransactions();
   }
 
-  txCloseAll(): void {}
+  async txCloseAll(): Promise<void> {}
 
   /** Writes are durable when `exec` returns; there is no WAL to fold. */
-  checkpoint(): void {}
+  async checkpoint(): Promise<void> {}
 
-  storageBytes(): number {
+  async storageBytes(): Promise<number> {
     const declared = Number(this.#sql.databaseSize ?? 0);
     if (Number.isFinite(declared) && declared > 0) return declared;
     try {
@@ -406,7 +407,7 @@ export class SqliteEngine implements GraphEngine {
     }
   }
 
-  exportImage(): Uint8Array {
+  async exportImage(): Promise<Uint8Array> {
     const objects = this.#sql
       .exec(
         `SELECT type, name, sql FROM sqlite_master
@@ -432,7 +433,7 @@ export class SqliteEngine implements GraphEngine {
     return new TextEncoder().encode(JSON.stringify(snapshot));
   }
 
-  importImage(bytes: Uint8Array): void {
+  async importImage(bytes: Uint8Array): Promise<void> {
     const snapshot = JSON.parse(new TextDecoder().decode(bytes)) as SqliteSnapshot;
     if (snapshot?.format !== "SQLITE1") {
       throw new Error(`unsupported snapshot format ${String((snapshot as { format?: string })?.format)}`);
@@ -474,7 +475,7 @@ export class SqliteEngine implements GraphEngine {
     }
   }
 
-  close(): void {}
+  async close(): Promise<void> {}
 }
 
 /** Split a script on semicolons that are not inside a string, comment or `BEGIN … END`. */

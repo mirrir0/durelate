@@ -96,7 +96,7 @@ describe("a sql graph", () => {
       engine: { kind: string; dialect: string; snapshotFormat: string };
     };
     expect(info.engine.kind).toBe("sqlite");
-    expect(info.engine.dialect).toBe("sql");
+    expect(info.engine.dialect).toBe("sqlite");
     expect(info.engine.snapshotFormat).toBe("SQLITE1");
   });
 
