@@ -36,66 +36,60 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Pinned, because the C API this binds to is not a stable contract: it is
-# whatever lib/ happened to export at the commit we built.
+# Pinned to a release, because the C API this binds to is not a stable contract:
+# it is whatever lib/ happened to export at the commit we built. `main` is not
+# buildable at the moment — its duckdb submodule is a 2.0 development snapshot
+# whose C++ API has moved past the nanoarrow extension pinned beside it.
 DUCKDB_WASM_REPO=https://github.com/duckdb/duckdb-wasm
-DUCKDB_WASM_COMMIT=8963e7ae68274b5b9c184e8ff54ad47401a1db5c
-DUCKDB_COMMIT=8d78114e
-NANOARROW_COMMIT=8f9b4434ef037c421a95e07d1b955fa41d832daf
+DUCKDB_WASM_TAG=v1.33.0
+DUCKDB_WASM_COMMIT=fa1d47b38ed0821cecab0bdc331c48abd0f2cc65
+DUCKDB_COMMIT=d1dc88f950d456d72493df452dabdcd13aa413dd
 
 if [[ ! -d "$DIR/.git" ]]; then
   echo "== clone $DUCKDB_WASM_REPO =="
   mkdir -p "$(dirname "$DIR")"
-  git clone --depth 1 "$DUCKDB_WASM_REPO" "$DIR"
+  git clone --depth 1 --branch "$DUCKDB_WASM_TAG" "$DUCKDB_WASM_REPO" "$DIR"
 fi
 
 cd "$DIR"
 
-# The wasm build needs the engine, the Arrow bridge and rapidjson. gtest, gflags
-# and the benchmark suite are for the native library's tests and never link into
-# the wasm module, so they are not checked out.
+# The wasm build needs the engine and rapidjson (its own config parser).
+# `submodules/arrow` is Apache Arrow C++, which nothing here links against —
+# DuckDB's Arrow support goes through its own C data interface — and gtest,
+# gflags and the benchmark suite are for the native library's tests.
 echo "== submodules =="
-git submodule update --init --depth 1 \
-  submodules/duckdb submodules/duckdb-nanoarrow submodules/rapidjson submodules/benchmark
+git submodule update --init --depth 1 submodules/duckdb submodules/rapidjson submodules/benchmark
 
-echo "== patches =="
-# Applied to the nanoarrow extension: its IPC body compression wants liblz4 and
-# libzstd built for wasm, which upstream gets from vcpkg. Two more wasm
-# dependencies for a feature nothing here asks for is not a trade worth making.
-for patch in "$ROOT"/patches/duckdb/*.patch; do
-  [[ -e "$patch" ]] || continue
-  if git -C submodules/duckdb-nanoarrow apply --check "$patch" 2>/dev/null; then
-    git -C submodules/duckdb-nanoarrow apply "$patch"
-    echo "applied $(basename "$patch")"
-  else
-    echo "already applied or conflicting: $(basename "$patch")"
-  fi
-done
-
+# `mvp` rather than `eh`: the wasm-EH build needs WebAssembly exception
+# handling, and this module only has to run on one host, where JS-based
+# exceptions (-sDISABLE_EXCEPTION_CATCHING=0) are the well-trodden path.
+#
 # `relsize` links with -DWASM_MIN_SIZE=1, which is the difference between a
 # module that fits a Worker script and one that does not.
-echo "== build ($MODE/base) =="
-GEN=ninja CORES="${CORES:-$(sysctl -n hw.ncpu)}" \
-  ./scripts/wasm_build_lib.sh "$MODE" base
+#
+# CMAKE_POLICY_VERSION_MINIMUM is for rapidjson, whose CMakeLists predates
+# cmake_minimum_required(3.5) and which CMake 4 refuses to configure otherwise.
+echo "== build ($MODE/mvp) =="
+CMAKE_POLICY_VERSION_MINIMUM=3.5 GEN=ninja CORES="${CORES:-$(sysctl -n hw.ncpu)}" \
+  ./scripts/wasm_build_lib.sh "$MODE" mvp
 
 BUNDLE="$DIR/packages/duckdb-wasm/src/bindings"
-ls -l "$BUNDLE/duckdb-base.wasm" "$BUNDLE/duckdb-base.js"
-shasum -a 256 "$BUNDLE/duckdb-base.wasm" "$BUNDLE/duckdb-base.js"
+ls -l "$BUNDLE/duckdb-mvp.wasm" "$BUNDLE/duckdb-mvp.js"
+shasum -a 256 "$BUNDLE/duckdb-mvp.wasm" "$BUNDLE/duckdb-mvp.js"
 
 if [[ "$SYNC" == yes ]]; then
   DEST="$ROOT/src/duckdb-wasm"
   rm -rf "$DEST"
   mkdir -p "$DEST"
-  cp "$BUNDLE/duckdb-base.wasm" "$DEST/duckdb-base.wasm"
-  cp "$BUNDLE/duckdb-base.js" "$DEST/duckdb-base.js"
+  cp "$BUNDLE/duckdb-mvp.wasm" "$DEST/duckdb-mvp.wasm"
+  cp "$BUNDLE/duckdb-mvp.js" "$DEST/duckdb-mvp.js"
   echo "== synced to src/duckdb-wasm =="
 fi
 
 cat <<EOF
 
 Provenance for src/duckdb-wasm/README.md:
-  duckdb-wasm  $DUCKDB_WASM_COMMIT
+  duckdb-wasm  $DUCKDB_WASM_COMMIT ($DUCKDB_WASM_TAG)
   duckdb       $DUCKDB_COMMIT
-  nanoarrow    $NANOARROW_COMMIT
-  mode         $MODE/base (single-threaded, -fwasm-exceptions, FILESYSTEM=0)
+  mode         $MODE/mvp (single-threaded, JS exceptions, FILESYSTEM=0)
 EOF
