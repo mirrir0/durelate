@@ -156,7 +156,7 @@ export class Graph extends DurableObject<Env> {
       // the graph speaks and the snapshot it exports, so changing it later is a
       // new graph, not an update.
       if (engine !== undefined && !isEngineKind(engine)) {
-        return fail(400, Codes.invalidRequest, "engine must be one of relate, sqlite, pglite");
+        return fail(400, Codes.invalidRequest, "engine must be one of relate, pglite, sqlite");
       }
       const recorded = await this.ctx.storage.get<EngineKind>(ENGINE_KEY);
       if (recorded && engine !== undefined && recorded !== engine) {

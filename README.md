@@ -30,23 +30,30 @@ curl -s -u "neo4j:ok_…" -H 'content-type: application/json' \
 ```
 Worker (control plane)            Durable Object (one per graph)
   POST /tenants       mint          Graph
-  POST /graphs        mint   ────►  engine: "relate" | "sqlite"
-  POST /db/:id/query/v2               • relate_bg.wasm over a SQLite VFS
-  POST /graphs/:id/query              • or the object's own SQLite
-  POST /graphs/:id/schema             • tokens (owner + data, hashed)
-  POST /graphs/:id/export             • transactions (relate only)
-  POST /graphs/:id/import             • audit ring (statements, never values)
-  POST /graphs/:id/wipe               • checkpoint alarm
-        │
+  POST /graphs        mint   ────►  engine: "relate" | "pglite" | "sqlite"
+  POST /db/:id/query/v2               • relate: Cypher, Relate's wasm build
+  POST /graphs/:id/query              • pglite: PostgreSQL 18, compiled to wasm
+  POST /graphs/:id/schema             • sqlite: the object's own storage
+  POST /graphs/:id/export             • tokens (owner + data, hashed)
+  POST /graphs/:id/import             • transactions (relate, pglite)
+  POST /graphs/:id/wipe               • audit ring (statements, never values)
+        │                             • checkpoint alarm
         ├─► D1   tenants, graph index, snapshots, control events
         └─► R2   snapshot mirror (bulk bytes)
 ```
 
 The host is engine-agnostic: identity, credentials, caps, audit, snapshots and
 the wire are the same for every engine. An engine owns a dialect and the bytes
-it stores it in. Three ship — Relate (Cypher), the object's own SQLite, and
-**PostgreSQL 18 compiled to wasm** (`pglite`) — and `docs/ENGINES.md` is the
-contract, the capability matrix, and how each one is stored.
+it stores it in. Three ship:
+
+| engine | dialect | what it is |
+|---|---|---|
+| `relate` | `cypher` | Relate's wasm build, vendored and patched |
+| `pglite` | `postgres` | **PostgreSQL 18 compiled to wasm**, its filesystem in the object |
+| `sqlite` | `sqlite` | the object's own storage, exposed as a SQL source |
+
+`docs/ENGINES.md` is the contract, the capability matrix, and how each one is
+stored. The engine is chosen when the graph is created and never changes.
 
 ## Why it is built this way
 
@@ -440,15 +447,15 @@ re-applying the patches, reading a contract failure, and what to do about it —
   cannot restore in place: its wasm memory is not released by `close()`, and two
   64 MiB instances do not fit in a 128 MB object, so the host answers `501` and
   the snapshot stays an archive. Its cold boot is ~1–4 s (a real Postgres
-  starting), and it holds one instance per object. A `sqlite` graph has
-  no managed transactions: `state.storage.sql` refuses `BEGIN`/`SAVEPOINT` and
+  starting), and it holds one instance per object. A `sqlite` graph has no
+  managed transactions: `state.storage.sql` refuses `BEGIN`/`SAVEPOINT` and
   offers only a synchronous callback, which cannot stay open across two HTTP
-  requests. It answers `501` rather than pretending. Its read-only credentials
-  are enforced by classifying the statement (a conservative keyword scan outside
-  strings and comments) because there is no read-only connection to open — so a
-  column literally named `delete` is refused. Its parameters are positional
-  (an array); Cypher's are named. `/info` and discovery publish the engine and
-  its dialect, so a consumer can branch once.
+  requests, so it answers `501` rather than pretending. Its read-only
+  credentials are enforced by classifying the statement (a conservative keyword
+  scan outside strings and comments) because there is no read-only connection to
+  open — so a column literally named `delete` is refused. Both SQL engines take
+  positional parameters (an array); Cypher's are named. `/info` and discovery
+  publish the engine and its dialect, so a consumer can branch once.
 - **The statement budget cannot fire in production.** This is the sharpest
   limit in the system, and it was measured, not guessed. The wasm build has no
   timer thread, so the budget is enforced inline at the engine's cancellation

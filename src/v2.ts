@@ -37,8 +37,8 @@ export const discovery = (origin: string) => ({
     // Cypher can check this before it sends a statement.
     engines: [
       { engine: "relate", dialect: "cypher" },
-      { engine: "sqlite", dialect: "sqlite" },
       { engine: "pglite", dialect: "postgres" },
+      { engine: "sqlite", dialect: "sqlite" },
     ],
   },
 });

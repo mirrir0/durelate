@@ -2,31 +2,31 @@
 
 durelate is a host. It owns identity, credentials, caps, audit, snapshots, the
 queue, and the wire. An **engine** owns a query language and the bytes it stores
-them in. Two ship today:
+them in. Three ship:
 
-| | `relate` | `sqlite` | `pglite` |
+| | `relate` | `pglite` | `sqlite` |
 |---|---|---|---|
-| dialect | `cypher` | `sqlite` | `postgres` |
-| what it is | Relate's wasm build, vendored and patched | the Durable Object's own SQLite | PostgreSQL 18 compiled to wasm, in the object |
-| storage | `opfs://<id>` through the OPFS shim, chunked into `ctx.storage.sql` | `ctx.storage.sql` directly | a POSIX filesystem in `ctx.storage.sql`, 8 KiB pages |
-| snapshot | `DRLI1` | `SQLITE1` (structured dump: DDL + rows) | `PGDATA1` (gzipped `PGFS1`: a header per file, then its bytes) |
-| schema shape | `graph` — element types, labels, constraints | `relational` — tables, columns, indexes, keys | `relational`, from `information_schema` |
-| managed transactions | yes | **no** (see below) | yes — real `BEGIN`/`COMMIT` |
-| restore in place | yes | yes | **no** (see below) |
-| parameters | named (`{"n": 1}`) | positional (`[1]`) | positional (`[1]`, `$1` in the SQL) |
-| fold | WAL checkpoint + slot reclaim | nothing to fold | `CHECKPOINT` |
-| bundle cost | 8.2 MB wasm (3.1 MB gzip) | none | 10.1 MB wasm + 4.5 MB seed + 0.4 MB initdb (compressed: ~7 MB) |
-| cold boot | ~200 ms | instant | ~1–4 s |
+| dialect | `cypher` | `postgres` | `sqlite` |
+| what it is | Relate's wasm build, vendored and patched | **PostgreSQL 18 compiled to wasm**, in the object | the Durable Object's own storage, as a SQL source |
+| storage | `opfs://<id>` through the OPFS shim, chunked into `ctx.storage.sql` | a POSIX filesystem in `ctx.storage.sql`, 8 KiB pages | `ctx.storage.sql` directly |
+| snapshot | `DRLI1` | `PGDATA1` (gzipped `PGFS1`: a header per file, then its bytes) | `SQLITE1` (structured dump: DDL + rows) |
+| schema shape | `graph` — element types, labels, constraints | `relational`, from `information_schema` | `relational` — tables, columns, indexes, keys |
+| managed transactions | yes | yes — real `BEGIN`/`COMMIT` | **no** (see below) |
+| restore in place | yes | **no** (see below) | yes |
+| parameters | named (`{"n": 1}`) | positional (`[1]`, `$1` in the SQL) | positional (`[1]`) |
+| fold | WAL checkpoint + slot reclaim | `CHECKPOINT` | nothing to fold |
+| bundle cost | 8.2 MB wasm (3.1 MB gzip) | 10.1 MB wasm + 4.5 MB seed + 0.4 MB initdb (compressed: ~7 MB) | none |
+| cold boot | ~200 ms | ~1–4 s | instant |
 
-The default is `relate`, which is what every graph created before the host had
-a second engine already is. The engine is fixed at creation: it decides the
+The default is `relate`, which is what every graph created before the host
+learned any other engine already is. The engine is fixed at creation: it decides the
 store's format, the dialect and the snapshot, so changing it later is a new
 graph, not an update.
 
 ## The contract
 
 `src/engines/types.ts` is the whole of it. The load-bearing decision is that it
-is **synchronous**:
+is **asynchronous**, and that the object's one queue is what makes that safe:
 
 ```ts
 query(statement, params, options): EngineResult
@@ -35,12 +35,11 @@ txBegin / txQuery / txCommit / txRollback / txCloseAll
 checkpoint() / storageBytes() / schema() / exportImage() / importImage() / close()
 ```
 
-A Durable Object's storage is synchronous, a request must not interleave with
-itself while a statement runs, and every engine hosted so far is a synchronous
-library. An engine that needs to `await` mid-query cannot be hosted here: it
-needs its own Worker in front of an execution context the runtime can terminate,
-because there is no way to keep a single-writer guarantee across a suspension
-point.
+An engine may suspend mid-statement — PGlite does, because its filesystem
+callbacks are promises — and the host guarantees it will not interleave another
+engine operation while it is suspended. Single-writer is the queue's job, not
+the engine's. That is why the interface is async and why `fetch` serialises
+every engine-touching request behind the previous one.
 
 Everything else is a **declared capability** rather than an assumption:
 

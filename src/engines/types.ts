@@ -19,7 +19,7 @@
 export type Dialect = "cypher" | "sqlite" | "postgres";
 
 /** The registry's `engine` column. Stable strings: they are in the API. */
-export type EngineKind = "relate" | "sqlite" | "pglite";
+export type EngineKind = "relate" | "pglite" | "sqlite";
 
 export interface EngineDescriptor {
   kind: EngineKind;
@@ -144,7 +144,7 @@ export interface GraphEngine {
 }
 
 /** Every engine the host can open, by registry name. */
-export const ENGINE_KINDS: readonly EngineKind[] = ["relate", "sqlite", "pglite"];
+export const ENGINE_KINDS: readonly EngineKind[] = ["relate", "pglite", "sqlite"];
 
 export const isEngineKind = (value: unknown): value is EngineKind =>
   typeof value === "string" && (ENGINE_KINDS as readonly string[]).includes(value);
