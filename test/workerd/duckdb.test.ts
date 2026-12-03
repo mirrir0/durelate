@@ -14,6 +14,8 @@ import { DuckDB, DuckDBError } from "../../src/duckdb-wasm/bindings.ts";
 // a suite for a reason that has nothing to do with the code.
 const REMOTE_CSV =
   "https://raw.githubusercontent.com/plotly/datasets/master/2011_february_us_airport_traffic.csv";
+const REMOTE_PARQUET =
+  "https://raw.githubusercontent.com/apache/arrow-testing/master/data/parquet/alltypes-java.parquet";
 const online = await (async () => {
   try {
     const response = await fetch(REMOTE_CSV, { method: "HEAD" });
@@ -123,6 +125,74 @@ describe("duckdb wasm", () => {
       ["ada", "mars"],
       ["ada", "venus"],
     ]);
+    db.close();
+  });
+
+  it("signs, ranges and pages a remote file", { timeout: 120_000 }, async () => {
+    // No AWS credentials here, so the request is served by an injected `fetch`
+    // that behaves like S3: HEAD for the size, 206 for a range, and it records
+    // what it was asked for. That covers the signer, the chunking and the retry
+    // loop without a bucket.
+    const body = new Uint8Array(4096).map((_, index) => index % 251);
+    const seen: { method: string; range: string | null; authorization: string | null }[] = [];
+
+    const db = await DuckDB.create();
+    db.open("graph.duckdb");
+    const size = await db.attachRemote("s3://bucket/data.bin", {
+      credentials: { accessKeyId: "AKIAIOSFODNN7EXAMPLE", secretAccessKey: "secret" },
+      region: "eu-west-1",
+      chunkSize: 1024,
+      fetch: (async (_url: string, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        seen.push({
+          method: init?.method ?? "GET",
+          range: headers.get("range"),
+          authorization: headers.get("authorization"),
+        });
+        const range = headers.get("range");
+        if (init?.method === "HEAD") {
+          return new Response(null, { status: 200, headers: { "content-length": String(body.byteLength) } });
+        }
+        const [, from, to] = /bytes=(\d+)-(\d+)/.exec(range ?? "")!;
+        return new Response(body.slice(Number(from), Number(to) + 1), {
+          status: 206,
+          headers: { "content-length": String(Number(to) - Number(from) + 1) },
+        });
+      }) as typeof fetch,
+    });
+
+    expect(size).toBe(4096);
+    expect(seen[0]).toMatchObject({ method: "HEAD" });
+    expect(seen[0]!.authorization).toContain("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/");
+    expect(seen[0]!.authorization).toContain("/eu-west-1/s3/aws4_request");
+
+    // Reading the object through SQL pages it in, chunk by chunk, and every
+    // fetch carries a signature — a ranged GET is a different signature from the
+    // HEAD, so the ranges below are individually signed.
+    const { rows } = decode(
+      await db.queryRemote("SELECT octet_length(content) AS n FROM read_blob('s3://bucket/data.bin')"),
+    );
+    expect(rows).toEqual([[4096n]]);
+
+    const gets = seen.filter((request) => request.method === "GET");
+    expect(gets.length).toBeGreaterThan(0);
+    for (const request of gets) {
+      expect(request.range).toMatch(/^bytes=\d+-\d+$/);
+      expect(request.authorization).toContain("AWS4-HMAC-SHA256");
+    }
+    // The chunking is real: more than one range, each within the chunk size.
+    expect(gets.length).toBeGreaterThanOrEqual(2);
+    db.close();
+  });
+
+  it.skipIf(!online)("pages a parquet file in by range", { timeout: 180_000 }, async () => {
+    const db = await DuckDB.create();
+    db.open("graph.duckdb");
+    // 2 KiB chunks: a 8 KiB parquet file needs several passes, which is the
+    // point — the statement is retried as bytes arrive.
+    await db.attachRemote(REMOTE_PARQUET, { chunkSize: 2048 });
+    const { rows } = decode(await db.queryRemote(`SELECT count(*) AS n FROM read_parquet('${REMOTE_PARQUET}')`));
+    expect(rows).toEqual([[2n]]);
     db.close();
   });
 

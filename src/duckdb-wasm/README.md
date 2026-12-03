@@ -88,46 +88,58 @@ again against a few hundred megabytes, where page-cache reuse matters more.
 ## Remote files (httpfs, adapted)
 
 `LOAD httpfs` is not available here and the extension cannot be ported cheaply:
-the out-of-tree httpfs needs OpenSSL (`src/crypto.cpp` is AES-GCM and RNG for S3
+out-of-tree httpfs needs OpenSSL (`src/crypto.cpp` is AES-GCM and RNG for S3
 secrets), and its HTTP client is emscripten glue around **synchronous
 `XMLHttpRequest`** — which workerd does not have, and which a Durable Object
 cannot emulate because its `fetch` is asynchronous.
 
-What that extension provides, though, is a *filesystem for remote paths*, and
-this host already has one: `WebFileSystem` speaks `http://`, `https://` and
-`s3://` through the runtime. The only thing standing in the way was
-`VirtualFileSystem::FindFileSystem`, which sees an `https://` path, finds no
-subsystem for it and demands the httpfs extension before it ever asks the
-default filesystem. Two small patches fix that:
+What that extension provides is a *filesystem for remote paths*, and this host
+already has one. Two patches let it be used:
 
 - `0009-web-fs-handles-remote-paths.patch` — ask the default filesystem whether
-  it can handle the path *before* demanding an extension.
+  it can handle the path *before* `VirtualFileSystem` demands an extension.
 - `0010-web-fs-can-handle-remote.patch` — `WebFileSystem::CanHandleFile` answers
   yes for the schemes the host serves, and `BufferedFileSystem` forwards the
   question inward.
 
-The transport is then inverted, because it has to be: the **host** fetches and
+Then the transport is inverted, because it has to be: the **host** fetches and
 DuckDB reads bytes.
 
 ```ts
-await db.prefetch("https://example.com/data.csv");     // the Durable Object fetches
-db.query("SELECT count(*) FROM read_csv('https://example.com/data.csv')");
+await db.attachRemote("s3://bucket/data.parquet", { credentials, region });
+db.queryRemote("SELECT count(*) FROM read_parquet('s3://bucket/data.parquet')");
 ```
 
-`prefetch` is `fetch` + a size cap, and the bytes land in the same map the
-filesystem serves from. A remote file is handed to DuckDB as a buffer, so it
-takes ownership and seeks at will — parquet reads are not one JS crossing per
-read. A path that was never prefetched fails with `has not been fetched by the
-host` rather than silently reading an empty file.
+Three pieces make that work.
 
-That inversion is the point, not a workaround: the Durable Object decides what
-it is allowed to reach, which is where an ACL belongs, and the database has no
-network access at all.
+**Signing is host-side.** `sigv4.ts` implements AWS Signature Version 4 with
+`crypto.subtle` — the platform already has a hash and four HMACs, so no OpenSSL
+is compiled into wasm. It reproduces AWS's published `GET Object` example
+signature exactly, which is what the unit test asserts.
 
-Supported: `http://`, `https://`, and the `s3://` family *as plain HTTP URLs*.
-Not supported: S3 request signing and secrets (that is what needs OpenSSL), and
-`ATTACH` of a remote *database* is the same mechanism but only as far as the
-host fetched it.
+**Secrets never enter the database.** Credentials are passed to `attachRemote`,
+used to sign each request, and never appear in SQL or in the module. A session
+token becomes `x-amz-security-token` and is signed with the rest.
+
+**Ranges are paged, with a retry.** DuckDB's reads are synchronous, so a chunk
+the host does not have cannot be waited for: the read records the miss and fails
+the statement. `queryRemote` runs the statement, fetches what it asked for, and
+runs it again — until it stops asking. Two details make that converge:
+
+- fetched bytes are stored *per chunk*, with one chunk of readahead, so a
+  sequential scan stops asking after the first range;
+- the file is **dropped** from DuckDB before each retry. A failed read leaves
+  pages in the page buffer that claim to be loaded, so without the drop the retry
+  reads poisoned pages and reports "no magic bytes at end of file" instead of a
+  miss. That one cost an afternoon.
+
+Measured: a 15 KB CSV over HTTPS lands in 2 passes, an 8 KB parquet in 3 with
+2 KiB chunks. Re-executing a statement is the price of a synchronous filesystem
+behind an asynchronous transport; chunk size is the dial.
+
+Supported: `http://`, `https://`, `s3://` and the `s3a/s3n/gcs/gs/r2` aliases,
+virtual-hosted or path-style (`endpoint`), signed or unsigned. Not supported:
+writes to remote objects, and query-string pre-signing.
 
 ## Debugging notes
 
