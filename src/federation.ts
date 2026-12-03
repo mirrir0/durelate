@@ -278,7 +278,123 @@ export function columnsLiteral(columns: Array<{ name: string; type: RelationType
   return `{${entries.join(", ")}}`;
 }
 
+// -----------------------------------------------------------------------------
+// Writes
+//
+// A write has to happen after the statement, not during it: DuckDB runs a
+// statement to completion inside wasm, and the host cannot await from there. So
+// a write is a *diff* — what the statement did to the rows the host loaded —
+// applied to the peer that owns them once the statement has returned. That is
+// the same shape a transaction has, and it is why a federated relation can be
+// written with SQL at all.
+
+/** What a statement did to a loaded relation, as rows in `columns` order. */
+export interface RelationChanges {
+  added: unknown[][];
+  removed: unknown[][];
+  changed: unknown[][];
+}
+
+export const noChanges = (changes: RelationChanges): boolean =>
+  changes.added.length === 0 && changes.removed.length === 0 && changes.changed.length === 0;
+
+/**
+ * The rows that differ between what was loaded and what is there now.
+ *
+ * `null` when the relation has no key: without one, a row cannot be identified,
+ * so "changed" and "removed" are guesses. A relation without a key is therefore
+ * readable and not writable, which is the only answer that cannot corrupt
+ * anything.
+ */
+export function diffRelation(before: RelationRows, after: RelationRows): RelationChanges | null {
+  const keyAt = before.key.map((name) => before.columns.findIndex((column) => column.name === name));
+  if (keyAt.length === 0 || keyAt.some((index) => index < 0)) return null;
+
+  const identity = (row: unknown[], at: number): string => {
+    // A row whose key the peer assigns arrives without one. Two such rows are
+    // two rows, not one, so a missing key gets a position of its own instead of
+    // collapsing into a single `null`.
+    if (before.generated && keyAt.every((index) => row[index] === null || row[index] === undefined)) {
+      return `\u0000new:${at}`;
+    }
+    return keyAt.map((index) => JSON.stringify(row[index] ?? null)).join("\u0000");
+  };
+
+  const was = new Map(before.rows.map((row, at) => [identity(row, at), row]));
+  const now = new Map(after.rows.map((row, at) => [identity(row, at), row]));
+
+  const added = after.rows.filter((row, at) => !was.has(identity(row, at)));
+  const removed = before.rows.filter((row, at) => !now.has(identity(row, at)));
+  const changed: unknown[][] = [];
+  for (const [id, row] of now) {
+    const previous = was.get(id);
+    if (previous && JSON.stringify(previous) !== JSON.stringify(row)) changed.push(row);
+  }
+  return { added, removed, changed };
+}
+
+/** How a SQL engine spells an identifier and a bound parameter. */
+export interface SqlDialect {
+  quote(name: string): string;
+  /** 1-based, because Postgres numbers its placeholders and the others do not. */
+  placeholder(index: number): string;
+}
+
+export const SQLITE_DIALECT: SqlDialect = { quote: (name) => `"${name.replaceAll('"', '""')}"`, placeholder: () => "?" };
+export const DUCKDB_DIALECT: SqlDialect = SQLITE_DIALECT;
+export const POSTGRES_DIALECT: SqlDialect = {
+  quote: (name) => `"${name.replaceAll('"', '""')}"`,
+  placeholder: (index) => `$${index}`,
+};
+
+/**
+ * A change set as statements, for the SQL engines.
+ *
+ * The host builds them and the engine runs them, because the difference between
+ * the three SQL dialects is a quote and a placeholder — not a reason for three
+ * copies of the same statement generator.
+ */
+export function sqlChanges(
+  dialect: SqlDialect,
+  relation: { name: string; columns: RelationRows["columns"]; key: string[] },
+  changes: RelationChanges,
+): Array<{ statement: string; params: unknown[] }> {
+  const names = relation.columns.map((column) => column.name);
+  const keyAt = relation.key.map((name) => names.indexOf(name)).filter((index) => index >= 0);
+  const valueAt = names.map((_, index) => index).filter((index) => !keyAt.includes(index));
+  const table = dialect.quote(relation.name);
+  const out: Array<{ statement: string; params: unknown[] }> = [];
+
+  for (const row of changes.removed) {
+    const where = keyAt
+      .map((index, at) => `${dialect.quote(names[index]!)} = ${dialect.placeholder(at + 1)}`)
+      .join(" AND ");
+    out.push({ statement: `DELETE FROM ${table} WHERE ${where}`, params: keyAt.map((index) => row[index]) });
+  }
+
+  for (const row of changes.added) {
+    const columns = names.map((name) => dialect.quote(name)).join(", ");
+    const values = names.map((_, index) => dialect.placeholder(index + 1)).join(", ");
+    out.push({ statement: `INSERT INTO ${table} (${columns}) VALUES (${values})`, params: row.slice() });
+  }
+
+  for (const row of changes.changed) {
+    const sets = valueAt
+      .map((index, at) => `${dialect.quote(names[index]!)} = ${dialect.placeholder(at + 1)}`)
+      .join(", ");
+    const where = keyAt
+      .map((index, at) => `${dialect.quote(names[index]!)} = ${dialect.placeholder(valueAt.length + at + 1)}`)
+      .join(" AND ");
+    out.push({
+      statement: `UPDATE ${table} SET ${sets} WHERE ${where}`,
+      params: [...valueAt.map((index) => row[index]), ...keyAt.map((index) => row[index])],
+    });
+  }
+
+  return out;
+}
+
 /** A relation with no rows, which is still a relation with columns. */
-export function emptyRelation(name: string, columns: RelationRows["columns"]): RelationRows {
-  return { name, columns, rows: [], truncated: false };
+export function emptyRelation(name: string, columns: RelationRows["columns"], key: string[] = []): RelationRows {
+  return { name, columns, key, rows: [], truncated: false };
 }

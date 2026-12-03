@@ -378,22 +378,48 @@ tables. A graph has two kinds of element type, so `Person` is one row per node
 and `FOLLOWS` is one row per edge, with `source` and `target` — which is what
 makes a graph joinable to itself and to a warehouse.
 
-**Reads are SQL; writes are a call.** A federated relation is a table the host
-loaded, so `INSERT` into it has nowhere to go. A write names the peer, the
-statement and the rows:
+**Writes are SQL too, and they land on the owner.** DuckDB runs a statement to
+completion inside wasm and cannot await from there, so a write cannot reach the
+peer *during* the statement. It reaches it immediately after: the host re-reads
+the relations the statement touched, works out what was added, removed and
+changed, and sends only that to the database that owns the rows, which applies it
+in its own dialect.
 
-```sh
-curl -s -X POST $BASE/graphs/$LAKE/federate/warehouse/apply \
-  -H "authorization: Bearer $LAKE_OWNER" -H 'content-type: application/json' \
-  -d '{"statement":"INSERT INTO customer_scores (email, tier) VALUES (?, ?) ON CONFLICT(email) DO UPDATE SET tier = excluded.tier",
-       "rows":[["ada@example.com","vip"]]}'
+```sql
+INSERT INTO warehouse.customer_scores (email, spend, orders, followers, tier)
+WITH spend AS (…), social AS (…), scores AS (…)
+SELECT email, spend, orders, followers, tier FROM scores
+ON CONFLICT (email) DO UPDATE SET spend = excluded.spend, tier = excluded.tier;
+
+UPDATE social.Person SET spend = s.spend, tier = s.tier
+FROM (… SELECT email, spend, tier FROM scores) s
+WHERE social.Person.email = s.email;
 ```
 
-The peer runs the statement once per row, inside one transaction when its engine
-has one, and the answer says which it was: `atomic: true` for `duckdb`, `relate`
-and `pglite`, `atomic: false` for `sqlite`, whose storage refuses to hold a
-transaction open across statements. A batch that is not atomic applies in order
-and stops at the first failure, so a retry needs an upsert rather than an insert.
+The second statement is the one worth reading twice: it is SQL, and what lands is
+Cypher. The graph's engine turns "these rows changed" into `MATCH (n:Person)
+WHERE id(n) = … SET …`, so the analytics database never learns that `Person` is a
+label and the graph never learns SQL. That translation is the engine's, which is
+why the host does not have to know any dialect but DuckDB's.
+
+Two things follow from a diff needing to identify a row:
+
+- **A relation without a key is read-only.** The host refuses the write rather
+  than guessing which row moved. A graph node's key is its id, a table's is its
+  primary key, and a table without one cannot be written through a link.
+- **A graph is writable only where its type declares the properties.** A
+  relation's columns are the properties its rows carry, so `spend` is not a
+  column until some node has one — and an `UPDATE` cannot name a column that does
+  not exist. Declaring the element type is what makes the write possible.
+
+The peer applies the change set inside one transaction when its engine has one,
+so a `relate` or `pglite` write is all or nothing. `sqlite` cannot: its storage
+refuses to hold a transaction open across statements, so its rows land one at a
+time and a retry needs an upsert rather than an insert.
+
+There is also an explicit form, `POST /graphs/:id/federate/:name/apply`, which
+sends one statement and one parameter set per row. It is what a write-back is
+when the caller would rather say it than infer it.
 
 `examples/federation/` runs the whole thing — a warehouse, a social graph and an
 analytics database, joined in one statement and written back to both.
@@ -654,6 +680,15 @@ replaces the tables, and the next query reopens.
 - **One hop.** A peer that is answering a federated call may not federate
   further. Two objects each waiting on the next is how a cycle of queues
   deadlocks, so depth is capped at one and the refusal says so.
+- **A federated write costs a read of the relation.** The diff is computed by
+  re-reading what was loaded, so a statement that touches a relation costs its
+  row count — bounded by the cap, but a 10 000-row relation is a 10 000-row
+  comparison to change one row.
+- **A federated write is not a distributed transaction.** The peer applies the
+  diff after the local statement has already committed, so a peer that refuses
+  leaves this database changed and the peer not — the statement fails with `502`
+  and says so, and the next statement re-reads the peer and resynchronises. There
+  is no two-phase commit and no rollback across databases.
 - **Import replaces rather than merges.** It is reversible through the
   `pre-import` image, not incremental.
 - **Storage is reported, not enforced.** A write cannot be refused mid-statement

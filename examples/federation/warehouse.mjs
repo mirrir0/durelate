@@ -96,6 +96,12 @@ export class Warehouse {
     );
   }
 
+  /** How many rows the scores table holds — read with SQLite, from the owner. */
+  async scoreCount() {
+    const { values } = await this.client.query(this.graph, "SELECT count(*) AS n FROM customer_scores");
+    return Number(values[0]?.[0] ?? 0);
+  }
+
   /**
    * The table the analytics database wrote.
    *

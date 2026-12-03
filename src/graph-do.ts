@@ -32,11 +32,14 @@ import { openEngine } from "./engines/index.ts";
 import {
   FederationError,
   HOP_HEADER,
+  diffRelation,
   isLinkName,
   namespaceFor,
+  noChanges,
   referencedRelations,
   type Link,
 } from "./federation.ts";
+import type { RelationRows } from "./engines/types.ts";
 import {
   DEFAULT_ENGINE,
   isEngineKind,
@@ -129,6 +132,13 @@ interface TxEntry {
 }
 
 type Auth = { ok: true; principal: Principal } | { ok: false; response: Response };
+
+/** A relation the host loaded for a statement, and where it came from. */
+interface LoadedRelation {
+  alias: string;
+  link: Link;
+  relation: RelationRows;
+}
 
 export class Graph extends DurableObject<Env> {
   #engine?: GraphEngine;
@@ -360,8 +370,17 @@ export class Graph extends DurableObject<Env> {
     }
 
     if (path.startsWith("/relation/")) {
-      if (method !== "GET") return fail(405, Codes.methodNotAllowed, "method not allowed");
-      return await this.#relation(decodeURIComponent(path.slice("/relation/".length)), url, principal);
+      const rest = path.slice("/relation/".length).split("/");
+      const name = decodeURIComponent(rest[0] ?? "");
+      if (rest.length === 1) {
+        if (method !== "GET") return fail(405, Codes.methodNotAllowed, "method not allowed");
+        return await this.#relation(name, url, principal);
+      }
+      if (rest.length === 2 && rest[1] === "apply") {
+        if (method !== "POST") return fail(405, Codes.methodNotAllowed, "method not allowed");
+        return await this.#relationApply(name, request, principal);
+      }
+      return fail(405, Codes.methodNotAllowed, "method not allowed");
     }
 
     if (path === "/wipe") {
@@ -452,6 +471,8 @@ export class Graph extends DurableObject<Env> {
 
     const started = Date.now();
     const options = { maxExecutionMs: budget.maxExecutionMs, readOnly: mode === "read" };
+    /** The relations this statement loaded from peers, so their writes can go home. */
+    let loaded: LoadedRelation[] = [];
 
     // A batch: one statement, one parameter array per row. The shape a peer
     // sends when it applies a write-back, and the shape a caller can use to
@@ -479,7 +500,7 @@ export class Graph extends DurableObject<Env> {
       }
     } else {
       try {
-        await this.#resolveLinks(engine, statement);
+        loaded = await this.#resolveLinks(engine, statement);
       } catch (error) {
         if (error instanceof FederationError) {
           await this.#audit(principal, mode, statement, body.params, 0, Date.now() - started, error.code);
@@ -497,6 +518,21 @@ export class Graph extends DurableObject<Env> {
     } catch (error) {
       // A bad `params` shape is the client's, not the graph's.
       return fail(400, Codes.invalidRequest, String((error as Error)?.message ?? error));
+    }
+    // A write to a linked relation happened in the in-memory catalog; the peer
+    // that owns those rows has not seen it yet. That happens here, after the
+    // statement, because there is nowhere during it to await.
+    if (loaded.length > 0 && mode === "read_write") {
+      try {
+        await this.#applyLinks(engine, loaded);
+      } catch (error) {
+        await this.#audit(principal, mode, statement, body.params, 0, Date.now() - started, Codes.invalidRequest);
+        return fail(
+          502,
+          Codes.invalidRequest,
+          `the statement ran, but the write to a linked database did not land: ${String((error as Error)?.message ?? error)}`,
+        );
+      }
     }
     await this.#maybeFold(engine);
 
@@ -887,6 +923,56 @@ export class Graph extends DurableObject<Env> {
   }
 
   /**
+   * Apply a change set to this database's own relation.
+   *
+   * The peer's half of a federated write. The caller worked out what changed and
+   * sends only that, so a column it never mentioned is not blanked — and this
+   * engine, which is the only thing that knows its dialect, turns the change set
+   * into its own statements. A graph turns "one row changed" into `MATCH … SET`.
+   */
+  async #relationApply(name: string, request: Request, principal: Principal): Promise<Response> {
+    if (principal.kind === "data" && principal.mode !== "read_write") {
+      return fail(403, Codes.forbidden, "a read-only credential cannot write to a relation");
+    }
+    const engine = await this.#openEngine();
+    if (!engine.apply) {
+      return fail(
+        501,
+        Codes.txUnsupported,
+        `the ${engine.descriptor.kind} engine cannot apply a change set: it has no write path of its own`,
+      );
+    }
+    if (!isLinkName(name)) return fail(400, Codes.invalidRequest, "relation must be an identifier");
+
+    const body = (await request.json().catch(() => null)) as {
+      columns?: unknown;
+      key?: unknown;
+      added?: unknown;
+      removed?: unknown;
+      changed?: unknown;
+    } | null;
+    const columns = body?.columns;
+    const key = body?.key;
+    if (!Array.isArray(columns) || !Array.isArray(key)) {
+      return fail(400, Codes.invalidRequest, "columns and key are required");
+    }
+    const rows = (value: unknown): unknown[][] => (Array.isArray(value) ? (value as unknown[][]) : []);
+    const changes = { added: rows(body?.added), removed: rows(body?.removed), changed: rows(body?.changed) };
+
+    const started = Date.now();
+    try {
+      const applied = await engine.apply(name, columns as never, key as string[], changes);
+      const summary = `${name}: +${applied.added} ~${applied.changed} -${applied.removed}`;
+      await this.#audit(principal, "read_write", summary, null, applied.added + applied.changed, Date.now() - started, null);
+      return json({ id: this.#name, relation: name, ...applied });
+    } catch (error) {
+      const message = String((error as Error)?.message ?? error);
+      await this.#audit(principal, "read_write", `${name}: failed`, null, 0, Date.now() - started, Codes.invalidRequest);
+      return fail(400, Codes.invalidRequest, message);
+    }
+  }
+
+  /**
    * Write rows to a linked peer.
    *
    * The one thing a federated relation cannot do is be written through: the
@@ -959,9 +1045,10 @@ export class Graph extends DurableObject<Env> {
    * transaction — and the honest name for it is "read committed at statement
    * start", not "a copy".
    */
-  async #resolveLinks(engine: GraphEngine, statement: string): Promise<void> {
-    if (!engine.descriptor.federate || this.#links.size === 0) return;
-    if (!engine.catalog || !engine.load) return;
+  async #resolveLinks(engine: GraphEngine, statement: string): Promise<LoadedRelation[]> {
+    const loaded: LoadedRelation[] = [];
+    if (!engine.descriptor.federate || this.#links.size === 0) return loaded;
+    if (!engine.catalog || !engine.load) return loaded;
     for (const ref of referencedRelations(statement, new Set(this.#links.keys()))) {
       const link = this.#links.get(ref.alias)!;
       const namespace = namespaceFor(this.env, link.engine);
@@ -983,9 +1070,72 @@ export class Graph extends DurableObject<Env> {
           `${ref.alias}.${ref.relation}: the peer answered ${response.status}: ${(await response.text()).slice(0, 300)}`,
         );
       }
-      const rows = await response.json();
+      const relation = (await response.json()) as RelationRows;
       link.reads += 1;
-      await engine.load(ref.alias, rows as never);
+      await engine.load(ref.alias, relation);
+      loaded.push({ alias: ref.alias, link, relation });
+    }
+    return loaded;
+  }
+
+  /**
+   * Write back what the statement changed, to the databases that own it.
+   *
+   * This is the half that makes a federated relation writable with SQL. DuckDB
+   * runs a statement to completion inside wasm and cannot await from there, so
+   * the write cannot happen during execution — it happens here, as the
+   * difference between the rows that were loaded and the rows that are there
+   * now, applied to each owner in its own dialect.
+   *
+   * The peer is told what changed, not what the result should be: it applies
+   * inserts, updates and deletes to rows it already has, so a column the caller
+   * did not mention is not blanked.
+   */
+  async #applyLinks(engine: GraphEngine, loaded: LoadedRelation[]): Promise<void> {
+    if (loaded.length === 0 || !engine.loaded) return;
+    for (const { alias, link, relation: before } of loaded) {
+      const after = await engine.loaded(alias, before);
+
+      // No key, no identity, no diff: a relation without one is readable and
+      // not writable. But the write already happened — locally, in a table this
+      // database does not own — so staying quiet would leave the caller holding
+      // a success for a write that never reached anyone.
+      if (before.key.length === 0) {
+        if (JSON.stringify(before.rows) === JSON.stringify(after)) continue;
+        throw new FederationError(
+          Codes.invalidRequest,
+          `${alias}.${before.name} has no primary key, so it cannot be written through a link: ` +
+            `the change was made here and cannot be sent on`,
+        );
+      }
+
+      const changes = diffRelation(before, { ...before, rows: after });
+      if (!changes || noChanges(changes)) continue;
+
+      const namespace = namespaceFor(this.env, link.engine);
+      if (!namespace) {
+        throw new FederationError(
+          Codes.txUnsupported,
+          `${alias} is linked to the ${link.engine} engine, and this object has no namespace for it`,
+        );
+      }
+      const response = await this.#peerCall(
+        namespace,
+        link.peer,
+        `/relation/${encodeURIComponent(before.name)}/apply`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${link.token}`, "content-type": "application/json" },
+          body: JSON.stringify({ columns: before.columns, key: before.key, ...changes }),
+        },
+      );
+      if (!response.ok) {
+        throw new FederationError(
+          Codes.invalidRequest,
+          `${alias}.${before.name}: the peer refused the write (${response.status}): ` +
+            `${(await response.text()).slice(0, 300)}`,
+        );
+      }
     }
   }
 

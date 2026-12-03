@@ -29,7 +29,16 @@
 
 import { tableFromIPC } from "apache-arrow";
 import { DuckDB, DuckDBError } from "../duckdb-wasm/bindings.ts";
-import { columnsLiteral, duckdbTypeOf, encodeCsv, isLinkName, relationTypeOf, transferable } from "../federation.ts";
+import {
+  DUCKDB_DIALECT,
+  columnsLiteral,
+  duckdbTypeOf,
+  encodeCsv,
+  isLinkName,
+  relationTypeOf,
+  sqlChanges,
+  transferable,
+} from "../federation.ts";
 import { hasWriteKeyword, splitStatements, type SqlStorage } from "./sqlite.ts";
 import type {
   EngineDescriptor,
@@ -37,6 +46,7 @@ import type {
   EngineResult,
   GraphEngine,
   QueryOptions,
+  RelationChanges,
   RelationRows,
   SourceDocumentBase,
 } from "./types.ts";
@@ -599,7 +609,42 @@ export class DuckdbEngine implements GraphEngine {
     const rows = result.rows
       .slice(0, limit)
       .map((row) => columns.map((column) => transferable(row[column.name])));
-    return { name, columns, rows, truncated: result.rows.length > limit };
+    const keys = await this.#rows(
+      `SELECT constraint_column_names FROM duckdb_constraints()
+        WHERE constraint_type = 'PRIMARY KEY' AND table_name = '${name.replaceAll("'", "''")}'`,
+    );
+    const key = Array.isArray(keys[0]?.constraint_column_names)
+      ? (keys[0]!.constraint_column_names as unknown[]).map(String)
+      : [];
+    return { name, columns, key, rows, truncated: result.rows.length > limit };
+  }
+
+  /** Re-read a loaded relation, in the column order it was loaded with. */
+  async loaded(alias: string, relation: { name: string; columns: RelationRows["columns"] }): Promise<unknown[][]> {
+    const name = aliasFor(alias);
+    const projection = relation.columns.map((column) => quoteIdent(column.name)).join(", ");
+    const result = await this.#run(
+      `SELECT ${projection} FROM ${quoteIdent(name)}.${quoteIdent(relation.name)}`,
+      null,
+      { fold: false },
+    );
+    if (result.error) throw new Error(result.error.message);
+    return result.rows.map((row) => relation.columns.map((column) => transferable(row[column.name])));
+  }
+
+  /** Apply a change set to this database's own tables. */
+  async apply(
+    name: string,
+    columns: RelationRows["columns"],
+    key: string[],
+    changes: RelationChanges,
+  ): Promise<{ added: number; removed: number; changed: number }> {
+    const plan = sqlChanges(DUCKDB_DIALECT, { name, columns, key }, changes);
+    for (const { statement, params } of plan) {
+      const result = await this.#run(statement, JSON.stringify(params));
+      if (result.error) throw new Error(result.error.message);
+    }
+    return { added: changes.added.length, removed: changes.removed.length, changed: changes.changed.length };
   }
 
   /**
@@ -635,9 +680,19 @@ export class DuckdbEngine implements GraphEngine {
     // with `AS SELECT` instead would make the CSV reader's dialect sniffer part
     // of the contract — and a relation with no rows has nothing to sniff, so an
     // empty peer would fail to load at all.
-    const definition = relation.columns
-      .map((column) => `${quoteIdent(column.name)} ${duckdbTypeOf(column.type)}`)
-      .join(", ");
+    const definition = [
+      ...relation.columns.map((column) => `${quoteIdent(column.name)} ${duckdbTypeOf(column.type)}`),
+      // The peer's key travels with the relation, so `ON CONFLICT (email)` in a
+      // write-back resolves the way it would on the owner. Without it the loaded
+      // table is a pile of rows and an upsert has nothing to conflict on.
+      // A key the peer assigns is absent from a row that has just been created,
+      // so the loaded table must allow it to be null — and a table without a
+      // primary key is also a table an upsert cannot target, which is right:
+      // nobody upserts a node by an id they do not have.
+      ...(relation.key.length > 0 && relation.generated !== true
+        ? [`PRIMARY KEY (${relation.key.map((name) => quoteIdent(name)).join(", ")})`]
+        : []),
+    ].join(", ");
     const created = await this.#run(
       `CREATE OR REPLACE TABLE ${quoteIdent(name)}.${quoteIdent(relation.name)} (${definition})`,
       null,

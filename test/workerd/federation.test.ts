@@ -81,7 +81,8 @@ beforeAll(async () => {
         warehouse,
         `CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, country TEXT NOT NULL);
          CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER NOT NULL, amount REAL NOT NULL);
-         CREATE TABLE customer_scores (email TEXT PRIMARY KEY, spend REAL NOT NULL, followers INTEGER NOT NULL, tier TEXT NOT NULL);`,
+         CREATE TABLE customer_scores (email TEXT PRIMARY KEY, spend REAL NOT NULL, orders INTEGER NOT NULL,
+                                       followers INTEGER NOT NULL, tier TEXT NOT NULL);`,
       )
     ).status,
   ).toBe(200);
@@ -105,6 +106,21 @@ beforeAll(async () => {
     ).status,
   ).toBe(200);
 
+  // The graph type declares the properties the analytics database will write,
+  // because a column has to exist before an `UPDATE` can name it. A graph with
+  // no declared type is readable through a link and not writable.
+  expect(
+    (
+      await run(
+        social,
+        `ALTER CURRENT GRAPH TYPE SET {
+           (:\`Person\` => :\`Entity\` {\`name\` :: STRING, \`email\` :: STRING, \`spend\` :: FLOAT, \`tier\` :: STRING}),
+           (:\`Person\` =>)-[:\`FOLLOWS\` =>]->(:\`Person\` =>)
+         }`,
+      )
+    ).status,
+  ).toBe(200);
+
   // The social graph, seeded through Cypher.
   for (const [name, email] of [
     ["Ada Lovelace", "ada@example.com"],
@@ -112,7 +128,7 @@ beforeAll(async () => {
     ["Edsger Dijkstra", "edsger@example.com"],
   ]) {
     expect(
-      (await run(social, "CREATE (:Person {name: $name, email: $email})", { name, email })).status,
+      (await run(social, "CREATE (:Person:Entity {name: $name, email: $email})", { name, email })).status,
     ).toBe(200);
   }
   for (const [follower, followed] of [
@@ -211,7 +227,7 @@ describe("one statement across three databases", () => {
     expect(before).toEqual([[3]]);
 
     expect(
-      (await run(social, "CREATE (:Person {name: $name, email: $email})", {
+      (await run(social, "CREATE (:Person:Entity {name: $name, email: $email})", {
         name: "Barbara Liskov",
         email: "barbara@example.com",
       })).status,
@@ -252,7 +268,9 @@ describe("one statement across three databases", () => {
     const fields = await rows(
       await run(lake, "SELECT column_name FROM information_schema.columns WHERE table_name = 'FOLLOWS' ORDER BY column_name"),
     );
-    expect(fields.map((row) => row[0])).toEqual(["source", "target"]);
+    // `id` is the edge's own identity: two people can follow each other twice,
+    // and a write has to be able to name which edge it means.
+    expect(fields.map((row) => row[0])).toEqual(["id", "source", "target"]);
   });
 
   it("reads a relation that has no rows yet", async () => {
@@ -271,19 +289,157 @@ describe("one statement across three databases", () => {
   });
 });
 
+describe("writing through a link, in SQL", () => {
+  it("inserts into a linked table and the row appears in the database that owns it", async () => {
+    const inserted = await run(
+      lake,
+      `INSERT INTO warehouse.customer_scores (email, spend, orders, followers, tier)
+       VALUES ('sql@example.com', 42.5, 1, 7, 'casual')`,
+    );
+    expect(inserted.status).toBe(200);
+
+    // Read with the owner's own client. The row is not in the analytics
+    // database's file — it was never stored there.
+    expect(
+      await rows(await run(warehouse, "SELECT spend, orders, followers, tier FROM customer_scores WHERE email = 'sql@example.com'")),
+    ).toEqual([[42.5, 1, 7, "casual"]]);
+    expect(await rows(await run(lake, "SELECT count(*) FROM warehouse.customer_scores"))).toEqual([[1]]);
+  });
+
+  it("updates a linked table, and only the columns it names move", async () => {
+    expect(
+      (
+        await run(
+          lake,
+          "UPDATE warehouse.customer_scores SET spend = 43.5, tier = 'regular' WHERE email = 'sql@example.com'",
+        )
+      ).status,
+    ).toBe(200);
+
+    // `followers` was not in the SET, so the peer must not have blanked it.
+    expect(
+      await rows(await run(warehouse, "SELECT spend, orders, followers, tier FROM customer_scores WHERE email = 'sql@example.com'")),
+    ).toEqual([[43.5, 1, 7, "regular"]]);
+  });
+
+  it("deletes from a linked table", async () => {
+    expect((await run(lake, "DELETE FROM warehouse.customer_scores WHERE email = 'sql@example.com'")).status).toBe(200);
+    expect(await rows(await run(warehouse, "SELECT count(*) FROM customer_scores"))).toEqual([[0]]);
+  });
+
+  it("writes a graph node with SQL, and the graph sees a property change", async () => {
+    // The statement is SQL; what lands is Cypher. The analytics database never
+    // learns that `Person` is a label, and the graph never learns SQL.
+    const updated = await run(
+      lake,
+      "UPDATE social.Person SET spend = 900.25, tier = 'vip' WHERE email = 'ada@example.com'",
+    );
+    expect(updated.status).toBe(200);
+    expect(
+      await rows(await run(social, "MATCH (p:Person {email: 'ada@example.com'}) RETURN p.spend, p.tier")),
+    ).toEqual([[900.25, "vip"]]);
+  });
+
+  it("creates and deletes graph nodes with SQL", async () => {
+    expect(
+      (await run(lake, "INSERT INTO social.Person (name, email) VALUES ('Newcomer', 'new@example.com')")).status,
+    ).toBe(200);
+    expect(await rows(await run(social, "MATCH (p:Person {email: 'new@example.com'}) RETURN p.name"))).toEqual([
+      ["Newcomer"],
+    ]);
+
+    // Two at once: neither has an id, and they must not collapse into one row.
+    expect(
+      (
+        await run(
+          lake,
+          "INSERT INTO social.Person (name, email) VALUES ('Second', 'second@example.com'), ('Third', 'third@example.com')",
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      await rows(await run(social, "MATCH (p:Person) WHERE p.email IN ['second@example.com', 'third@example.com'] RETURN count(p)")),
+    ).toEqual([[2]]);
+
+    expect((await run(lake, "DELETE FROM social.Person WHERE email = 'new@example.com'")).status).toBe(200);
+    expect(await rows(await run(social, "MATCH (p:Person {email: 'new@example.com'}) RETURN p.name"))).toEqual([]);
+  });
+
+  it("does the whole write-back in two statements, one per owner", async () => {
+    const joined = await run(
+      lake,
+      // `INSERT` first, then the CTEs: DuckDB's parser wants the statement, and
+      // the query it reads from is allowed to be a `WITH`.
+      `INSERT INTO warehouse.customer_scores (email, spend, orders, followers, tier)
+       WITH spend AS (
+         SELECT c.email, coalesce(sum(o.amount), 0) AS spend, count(o.id) AS orders
+         FROM warehouse.customers c LEFT JOIN warehouse.orders o ON o.customer_id = c.id
+         GROUP BY c.email
+       ),
+       social AS (
+         SELECT p.email, count(f.source) AS followers
+         FROM social.Person p LEFT JOIN social.FOLLOWS f ON f.target = p.id
+         GROUP BY p.email
+       ),
+       scores AS (
+         SELECT s.email, s.spend, s.orders, coalesce(g.followers, 0) AS followers,
+                CASE WHEN s.spend >= 400 AND coalesce(g.followers, 0) >= 1 THEN 'vip'
+                     WHEN s.spend >= 100 THEN 'regular' ELSE 'casual' END AS tier
+         FROM spend s LEFT JOIN social g USING (email)
+       )
+       SELECT email, spend, orders, followers, tier FROM scores`,
+    );
+    expect(joined.status).toBe(200);
+    expect(await rows(await run(warehouse, "SELECT count(*) FROM customer_scores"))).toEqual([[3]]);
+  });
+
+  it("refuses to write a linked relation that has no primary key", async () => {
+    expect((await run(warehouse, "CREATE TABLE ledger (note TEXT, amount REAL)")).status).toBe(200);
+    expect(
+      (await run(warehouse, "INSERT INTO ledger VALUES ('opening', 10.0)")).status,
+    ).toBe(200);
+
+    const refused = await run(lake, "INSERT INTO warehouse.ledger VALUES ('extra', 5.0)");
+    expect(refused.status).toBe(502);
+    const body = (await refused.json()) as { errors: Array<{ message: string }> };
+    expect(body.errors[0]!.message).toContain("no primary key");
+
+    // And it did not reach the owner.
+    expect(await rows(await run(warehouse, "SELECT count(*) FROM ledger"))).toEqual([[1]]);
+  });
+
+  it("leaves a read-only link unable to write, whatever the statement", async () => {
+    const readOnly = await call(`/graphs/${warehouse.id}/tokens`, jsonRequest("POST", { mode: "read" }, warehouse.token));
+    const token = ((await readOnly.json()) as { token: string }).token;
+    expect((await federate(warehouse, "sqlite", "warehouse_ro", token)).status).toBe(200);
+
+    const refused = await run(lake, "DELETE FROM warehouse_ro.customer_scores");
+    // The write is made locally and refused at the peer, so the statement itself
+    // is the thing that fails — which is the right place to find out.
+    expect(refused.status).toBe(502);
+    expect(await rows(await run(warehouse, "SELECT count(*) FROM customer_scores"))).toEqual([[3]]);
+  });
+});
+
 describe("writing back through a link", () => {
   it("applies rows to the sqlite peer in one call", async () => {
     const scored = [
-      ["ada@example.com", 770.49, 1, "vip"],
-      ["grace@example.com", 573.25, 1, "vip"],
-      ["edsger@example.com", 275.75, 1, "regular"],
+      ["ada@example.com", 770.49, 2, 1, "vip"],
+      ["grace@example.com", 573.25, 1, 1, "vip"],
+      ["edsger@example.com", 275.75, 1, 1, "regular"],
     ];
     const applied = await call(
       `/graphs/${lake.id}/federate/warehouse/apply`,
       jsonRequest(
         "POST",
         {
-          statement: "INSERT INTO customer_scores (email, spend, followers, tier) VALUES (?, ?, ?, ?)",
+          // An upsert, because the SQL write-back test above already wrote these
+          // rows: a retry has to be able to finish rather than collide, which is
+          // the same advice the example gives.
+          statement:
+            "INSERT INTO customer_scores (email, spend, orders, followers, tier) VALUES (?, ?, ?, ?, ?) " +
+            "ON CONFLICT(email) DO UPDATE SET spend = excluded.spend, orders = excluded.orders, " +
+            "followers = excluded.followers, tier = excluded.tier",
           rows: scored,
         },
         lake.token,
@@ -296,10 +452,12 @@ describe("writing back through a link", () => {
     expect((await applied.json()) as { applied: number }).toMatchObject({ applied: 3, atomic: false });
 
     // Read it back with the owner's own client, not through the link.
-    expect(await rows(await run(warehouse, "SELECT email, spend, tier FROM customer_scores ORDER BY spend DESC"))).toEqual([
-      ["ada@example.com", 770.49, "vip"],
-      ["grace@example.com", 573.25, "vip"],
-      ["edsger@example.com", 275.75, "regular"],
+    expect(
+      await rows(await run(warehouse, "SELECT email, spend, orders, tier FROM customer_scores ORDER BY spend DESC")),
+    ).toEqual([
+      ["ada@example.com", 770.49, 2, "vip"],
+      ["grace@example.com", 573.25, 1, "vip"],
+      ["edsger@example.com", 275.75, 1, "regular"],
     ]);
   });
 
@@ -373,7 +531,7 @@ describe("writing back through a link", () => {
       jsonRequest(
         "POST",
         {
-          statement: "INSERT INTO customer_scores (email, spend, followers, tier) VALUES (?, ?, ?, ?)",
+          statement: "INSERT INTO customer_scores (email, spend, orders, followers, tier) VALUES (?, ?, ?, ?, ?)",
           rows: [["ada@example.com", 2.0, 0, "casual"]],
         },
         lake.token,

@@ -38,11 +38,22 @@ export class Graph {
     return await this.client.query(this.graph, statement, params);
   }
 
-  /** (Re)create the graph. Idempotent: run it as often as you like. */
+  /**
+   * (Re)create the graph. Idempotent: run it as often as you like.
+   *
+   * The graph type is declared first, and that is not decoration. A relation's
+   * columns are the properties its rows carry, so `spend` and `tier` would not
+   * exist as columns until some node had them — and an `UPDATE` cannot introduce
+   * a column it cannot name. Declaring the type is what makes the graph
+   * writable through SQL.
+   */
   async seed() {
     await this.run("MATCH (n:Person) DETACH DELETE n");
+    await this.run(GRAPH_TYPE);
     for (const [name, email] of PEOPLE) {
-      await this.run("CREATE (:Person {name: $name, email: $email})", { name, email });
+      // `:Entity` is implied by `:Person` in the declared type, and the engine
+      // enforces that a node carries every label its type implies.
+      await this.run("CREATE (:Person:Entity {name: $name, email: $email})", { name, email });
     }
     for (const [follower, followed] of FOLLOWS) {
       await this.run(
@@ -62,12 +73,22 @@ export class Graph {
     return values.map(([name, email, followers, spend, tier]) => ({ name, email, followers, spend, tier }));
   }
 
-  /**
-   * What the analytics database writes into the graph.
-   *
-   * The statement is here, not in the analytics module: a write to the graph is
-   * the graph's business, and the analytics database only says which rows it
-   * wants changed.
-   */
-  static SET_SCORE = "MATCH (p:Person {email: $email}) SET p.spend = $spend, p.tier = $tier";
+  /** How many nodes carry a tier — read with Cypher, from the graph. */
+  async scoredCount() {
+    const { values } = await this.run("MATCH (p:Person) WHERE p.tier IS NOT NULL RETURN count(p) AS n");
+    return Number(values[0]?.[0] ?? 0);
+  }
 }
+
+/**
+ * The graph type.
+ *
+ * `Person` implies `Entity`, which is how this Cypher dialect names an
+ * identifying label: the label after `=>` is the implied one, and it may not
+ * repeat the identifying label.
+ */
+export const GRAPH_TYPE = `ALTER CURRENT GRAPH TYPE SET {
+  (:\`Person\` => :\`Entity\` {\`name\` :: STRING, \`email\` :: STRING,
+                              \`spend\` :: FLOAT, \`tier\` :: STRING}),
+  (:\`Person\` =>)-[:\`FOLLOWS\` =>]->(:\`Person\` =>)
+}`;

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import {
   columnsLiteral,
+  diffRelation,
+  noChanges,
+  sqlChanges,
+  SQLITE_DIALECT,
+  POSTGRES_DIALECT,
   encodeCsv,
   isLinkName,
   referencedRelations,
@@ -169,6 +174,133 @@ describe("columnsLiteral", () => {
 
   it("escapes a quote in a column name", () => {
     expect(columnsLiteral([{ name: "it's", type: "string" }])).toBe("{'it''s': 'VARCHAR'}");
+  });
+});
+
+describe("diffRelation", () => {
+  const columns = [
+    { name: "email", type: "string" as const },
+    { name: "spend", type: "number" as const },
+    { name: "tier", type: "string" as const },
+  ];
+  const before = {
+    name: "scores",
+    columns,
+    key: ["email"],
+    rows: [
+      ["ada@example.com", 770.49, "vip"],
+      ["grace@example.com", 573.25, "vip"],
+      ["gone@example.com", 1.0, "casual"],
+    ],
+    truncated: false,
+  };
+
+  it("reports what was added, removed and changed, and nothing else", () => {
+    const changes = diffRelation(before, {
+      ...before,
+      rows: [
+        ["ada@example.com", 770.49, "regular"],
+        ["grace@example.com", 573.25, "vip"],
+        ["new@example.com", 5.0, "casual"],
+      ],
+    });
+    expect(changes).toEqual({
+      added: [["new@example.com", 5.0, "casual"]],
+      removed: [["gone@example.com", 1.0, "casual"]],
+      changed: [["ada@example.com", 770.49, "regular"]],
+    });
+    expect(noChanges(changes!)).toBe(false);
+  });
+
+  it("says nothing changed when nothing did", () => {
+    const changes = diffRelation(before, { ...before, rows: before.rows.map((row) => [...row]) });
+    expect(noChanges(changes!)).toBe(true);
+  });
+
+  it("refuses to diff a relation with no key, rather than guess", () => {
+    expect(diffRelation({ ...before, key: [] }, { ...before, key: [] })).toBeNull();
+    expect(diffRelation({ ...before, key: ["missing"] }, before)).toBeNull();
+  });
+
+  it("keeps two rows that have no key yet apart", () => {
+    // A graph node's id is assigned by the peer, so a newly created row has
+    // none. Two of them are two rows, not one.
+    const generated = {
+      name: "Person",
+      columns: [
+        { name: "id", type: "integer" as const },
+        { name: "email", type: "string" as const },
+        { name: "spend", type: "number" as const },
+      ],
+      key: ["id"],
+      generated: true,
+      rows: [] as unknown[][],
+      truncated: false,
+    };
+    const changes = diffRelation(generated, {
+      ...generated,
+      rows: [
+        [null, "a@example.com", 1.0],
+        [null, "b@example.com", 2.0],
+      ],
+    });
+    expect(changes!.added).toHaveLength(2);
+  });
+
+  it("treats a null key as a real value when the key is not generated", () => {
+    const fixed = { ...before, rows: [["a@example.com", 1.0, null]] };
+    const changes = diffRelation(fixed, { ...fixed, rows: [["a@example.com", 1.0, "vip"]] });
+    expect(changes!.changed).toEqual([["a@example.com", 1.0, "vip"]]);
+  });
+});
+
+describe("sqlChanges", () => {
+  const relation = {
+    name: "scores",
+    columns: [
+      { name: "email", type: "string" as const },
+      { name: "spend", type: "number" as const },
+      { name: "tier", type: "string" as const },
+    ],
+    key: ["email"],
+  };
+
+  it("builds an insert, an update and a delete, with the key in the WHERE", () => {
+    const plan = sqlChanges(SQLITE_DIALECT, relation, {
+      added: [["new@example.com", 1.5, "casual"]],
+      removed: [["gone@example.com", 2.0, "vip"]],
+      changed: [["ada@example.com", 770.49, "regular"]],
+    });
+    expect(plan).toEqual([
+      { statement: 'DELETE FROM "scores" WHERE "email" = ?', params: ["gone@example.com"] },
+      {
+        statement: 'INSERT INTO "scores" ("email", "spend", "tier") VALUES (?, ?, ?)',
+        params: ["new@example.com", 1.5, "casual"],
+      },
+      {
+        statement: 'UPDATE "scores" SET "spend" = ?, "tier" = ? WHERE "email" = ?',
+        params: [770.49, "regular", "ada@example.com"],
+      },
+    ]);
+  });
+
+  it("numbers placeholders for postgres", () => {
+    const plan = sqlChanges(POSTGRES_DIALECT, relation, {
+      added: [],
+      removed: [],
+      changed: [["ada@example.com", 770.49, "regular"]],
+    });
+    expect(plan[0]!.statement).toBe('UPDATE "scores" SET "spend" = $1, "tier" = $2 WHERE "email" = $3');
+  });
+
+  it("updates only the columns that are not the key", () => {
+    const plan = sqlChanges(SQLITE_DIALECT, { ...relation, key: ["email", "spend"] }, {
+      added: [],
+      removed: [],
+      changed: [["ada@example.com", 770.49, "vip"]],
+    });
+    expect(plan[0]!.statement).toBe('UPDATE "scores" SET "tier" = ? WHERE "email" = ? AND "spend" = ?');
+    expect(plan[0]!.params).toEqual(["vip", "ada@example.com", 770.49]);
   });
 });
 

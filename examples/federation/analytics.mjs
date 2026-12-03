@@ -46,15 +46,14 @@ export class Analytics {
   }
 
   /**
-   * One statement: spend from the warehouse, followers from the graph.
+   * The query behind both the read and the write.
    *
-   * `warehouse.customers` and `social.Person` are not tables in this database.
-   * They are the peers, read at the moment this runs.
+   * Defined once because the write-back reads the same thing: `INSERT … WITH`
+   * recomputes it on the peer's side of the join rather than shipping the rows
+   * back through this script.
    */
-  async scores() {
-    const { values } = await this.client.query(
-      this.lake,
-      `WITH spend AS (
+  #scoresCte() {
+    return `WITH spend AS (
            SELECT c.email, c.name, c.country,
                   coalesce(sum(o.amount), 0) AS spend,
                   count(o.id)                AS orders
@@ -70,14 +69,29 @@ export class Analytics {
            FROM ${this.aliases.social}.Person p
            LEFT JOIN ${this.aliases.social}.FOLLOWS f ON f.target = p.id
            GROUP BY p.email
-       )
-       SELECT s.email, s.name, s.country, s.spend, s.orders,
-              coalesce(g.followers, 0) AS followers,
-              CASE WHEN s.spend >= 400 AND coalesce(g.followers, 0) >= 2 THEN 'vip'
-                   WHEN s.spend >= 100 THEN 'regular'
-                   ELSE 'casual' END AS tier
-       FROM spend s LEFT JOIN social g USING (email)
-       ORDER BY s.spend DESC, s.email`,
+       ),
+       scores AS (
+           SELECT s.email, s.name, s.country, s.spend, s.orders,
+                  coalesce(g.followers, 0) AS followers,
+                  CASE WHEN s.spend >= 400 AND coalesce(g.followers, 0) >= 2 THEN 'vip'
+                       WHEN s.spend >= 100 THEN 'regular'
+                       ELSE 'casual' END AS tier
+           FROM spend s LEFT JOIN social g USING (email)
+       )`;
+  }
+
+  /**
+   * One statement: spend from the warehouse, followers from the graph.
+   *
+   * `warehouse.customers` and `social.Person` are not tables in this database.
+   * They are the peers, read at the moment this runs.
+   */
+  async scores() {
+    const { values } = await this.client.query(
+      this.lake,
+      `${this.#scoresCte()}
+       SELECT email, name, country, spend, orders, followers, tier FROM scores
+       ORDER BY spend DESC, email`,
     );
     return values.map(([email, name, country, spend, orders, followers, tier]) => ({
       email,
@@ -91,36 +105,40 @@ export class Analytics {
   }
 
   /**
-   * Replace the scores table in the warehouse.
+   * Write the scores into the warehouse, with SQL.
    *
-   * One call, one statement, one row of parameters per score. An upsert rather
-   * than an insert, because a SQLite peer cannot hold a transaction across
-   * statements: if a batch is interrupted the retry has to be able to finish it
-   * rather than collide with what is already there.
+   * The statement is an `INSERT … SELECT`: the analytics database recomputes the
+   * rows from both peers and inserts them into the linked table. The host then
+   * diffs that table against what it loaded and sends only what changed to the
+   * warehouse — which is why the SQLite owner sees an upsert it never ran.
    */
-  async publishToSqlite(scores) {
-    const applied = await this.client.apply(
+  async publishToSqlite() {
+    await this.client.query(
       this.lake,
-      this.aliases.warehouse,
-      `INSERT INTO customer_scores (email, spend, orders, followers, tier)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(email) DO UPDATE SET
+      `INSERT INTO ${this.aliases.warehouse}.customer_scores (email, spend, orders, followers, tier)
+       ${this.#scoresCte()}
+       SELECT email, spend, orders, followers, tier FROM scores
+       ON CONFLICT (email) DO UPDATE SET
          spend = excluded.spend, orders = excluded.orders,
          followers = excluded.followers, tier = excluded.tier`,
-      scores.map((s) => [s.email, s.spend, s.orders, s.followers, s.tier]),
     );
-    return applied.applied;
   }
 
-  /** Set a property on each node. The graph's own statement, applied there. */
-  async publishToGraph(scores) {
-    const applied = await this.client.apply(
+  /**
+   * Write the scores into the graph, with SQL.
+   *
+   * The statement is an `UPDATE`; what lands is Cypher. The graph's engine turns
+   * "these rows changed" into `MATCH (n:Person) WHERE id(n) = … SET …`, so the
+   * analytics database never has to know that `Person` is a label.
+   */
+  async publishToGraph() {
+    await this.client.query(
       this.lake,
-      this.aliases.social,
-      `MATCH (p:Person {email: $email}) SET p.spend = $spend, p.tier = $tier`,
-      scores.map((s) => ({ email: s.email, spend: s.spend, tier: s.tier })),
+      `UPDATE ${this.aliases.social}.Person
+       SET spend = s.spend, tier = s.tier
+       FROM (${this.#scoresCte()} SELECT email, spend, tier FROM scores) s
+       WHERE ${this.aliases.social}.Person.email = s.email`,
     );
-    return applied.applied;
   }
 
   /**

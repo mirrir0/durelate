@@ -79,6 +79,17 @@ export interface EngineDescriptor {
  */
 export type RelationType = "string" | "integer" | "number" | "boolean" | "timestamp";
 
+/**
+ * What a statement did to a loaded relation, as rows in the relation's column
+ * order. Defined with the host's federation logic; re-stated here so the engine
+ * contract does not depend on it.
+ */
+export interface RelationChanges {
+  added: unknown[][];
+  removed: unknown[][];
+  changed: unknown[][];
+}
+
 export interface RelationColumn {
   name: string;
   type: RelationType;
@@ -93,6 +104,21 @@ export interface RelationColumn {
 export interface RelationRows {
   name: string;
   columns: RelationColumn[];
+  /**
+   * The columns that identify a row, in the peer's own terms: a primary key, a
+   * node id, the ends of a relationship.
+   *
+   * Empty means the relation has no identity, and a relation with no identity is
+   * readable and not writable — a diff cannot tell an edited row from a removed
+   * one and an inserted one, and guessing is how a write silently duplicates.
+   */
+  key: string[];
+  /**
+   * True when the peer assigns the key rather than the caller: a graph node's
+   * id, an autoincrement column. A row may then arrive with no key at all, and
+   * the loaded table must allow that.
+   */
+  generated?: boolean;
   rows: unknown[][];
   /** True when the peer stopped at its row limit rather than at the end. */
   truncated: boolean;
@@ -239,6 +265,28 @@ export interface GraphEngine {
 
   /** Drop a catalog and everything the host loaded into it. */
   unload?(alias: string): Promise<void>;
+
+  /**
+   * Re-read a loaded relation, so the host can see what a statement changed.
+   *
+   * Returns rows positionally, in the order of the columns it was loaded with.
+   */
+  loaded?(alias: string, relation: { name: string; columns: RelationColumn[] }): Promise<unknown[][]>;
+
+  /**
+   * Apply a change set to this engine's own relation.
+   *
+   * The peer's side of a federated write: the host worked out what changed, and
+   * the engine — which is the only thing that knows its dialect — turns that
+   * into statements. A `relate` engine turns an `UPDATE` on a node relation into
+   * `MATCH … SET`, which is why the host never has to learn Cypher.
+   */
+  apply?(
+    name: string,
+    columns: RelationColumn[],
+    key: string[],
+    changes: RelationChanges,
+  ): Promise<{ added: number; removed: number; changed: number }>;
 
   /** Drop every handle. The host may then delete the underlying storage. */
   close(): Promise<void>;

@@ -27,6 +27,7 @@ import type {
   EngineDescriptor,
   EngineResult,
   GraphEngine,
+  RelationChanges,
   RelationRows,
   QueryOptions,
   SourceDocumentBase,
@@ -203,12 +204,32 @@ export class RelateEngine implements GraphEngine {
     // one `name` is decides what it means. The schema document already says:
     // a relationship type is matched as relationships, anything else as nodes.
     const document = await this.schema({ graph: this.#id, counts: false });
-    const relationships = (document.element_types as { relationships: Array<{ type: string }> }).relationships;
-    const isRelationship = relationships.some((type) => type.type === name);
+    const elementTypes = document.element_types as {
+      nodes: Array<{
+        identifying_label: string;
+        labels: string[];
+        properties: Array<{ key: string; type: string }>;
+      }>;
+      relationships: Array<{ type: string; properties: Array<{ key: string; type: string }> }>;
+    };
+    const nodeType = elementTypes.nodes.find((type) => type.identifying_label === name);
+    const isRelationship = elementTypes.relationships.some((type) => type.type === name);
+    // A declared property is a column even when no row carries it yet: that is
+    // what makes a graph writable through SQL, because a new property can only
+    // be introduced by a write that already has somewhere to put it.
+    const declared = isRelationship
+      ? (elementTypes.relationships.find((type) => type.type === name)?.properties ?? [])
+      : (nodeType?.properties ?? []);
+    // An element type's labels are its identifying label plus every implied one,
+    // and the engine enforces that a node carries all of them — so a node this
+    // engine creates has to be created with the whole set.
+    const nodeLabels = nodeType?.labels?.length ? nodeType.labels : [name];
 
     // The ends are returned as nodes and their ids read from the envelope: in
     // Cypher `a.id` is a *property* called `id`, not the element's own id, so
-    // asking for it that way silently yields nulls.
+    // asking for it that way silently yields nulls. The relationship itself is
+    // returned too, because its id is the only thing that identifies an edge —
+    // two people can follow each other twice.
     const statement = isRelationship
       ? `MATCH (a)-[r:\`${escaped}\`]->(b) RETURN a, b, r LIMIT ${limit + 1}`
       : `MATCH (n:\`${escaped}\`) RETURN n LIMIT ${limit + 1}`;
@@ -235,13 +256,16 @@ export class RelateEngine implements GraphEngine {
       const target = row.b as { id?: unknown } | undefined;
       flattened.push({
         head: isRelationship
-          ? [transferable(source?.id), transferable(target?.id)]
+          ? [transferable(element?.id), transferable(source?.id), transferable(target?.id)]
           : [transferable(element?.id)],
         properties,
       });
     }
 
+    for (const property of declared) if (!seen.has(property.key)) seen.add(property.key) && keys.push(property.key);
+
     const types = new Map<string, ReturnType<typeof relationTypeOf>>();
+    for (const property of declared) types.set(property.key, relationTypeOf(property.type));
     for (const { properties } of flattened) {
       for (const key of keys) {
         const value = properties[key];
@@ -251,18 +275,139 @@ export class RelateEngine implements GraphEngine {
     }
 
     const columns = [
+      { name: "id", type: "integer" as const },
       ...(isRelationship
         ? [
             { name: "source", type: "integer" as const },
             { name: "target", type: "integer" as const },
           ]
-        : [{ name: "id", type: "integer" as const }]),
+        : []),
       ...keys.map((key) => ({ name: key, type: types.get(key) ?? "string" })),
     ];
     const rows = flattened
       .slice(0, limit)
       .map(({ head, properties }) => [...head, ...keys.map((key) => transferable(properties[key]))]);
-    return { name, columns, rows, truncated: flattened.length > limit };
+    // A node's id is the engine's to assign: a row that has just been created
+    // has no id until the peer writes it.
+    return { name, columns, key: ["id"], generated: true, rows, truncated: flattened.length > limit };
+  }
+
+  /**
+   * Apply a change set, in Cypher.
+   *
+   * This is the half that makes a graph writable through SQL: the host worked
+   * out that a row was added, removed or changed, and only this engine knows
+   * that "removed" on a node relation means `DETACH DELETE` and that a changed
+   * row is a `SET` on the element with that id.
+   *
+   * Every statement binds its values, so a property that came from another
+   * database cannot become Cypher.
+   */
+  async apply(
+    name: string,
+    columns: RelationRows["columns"],
+    _key: string[],
+    changes: RelationChanges,
+  ): Promise<{ added: number; removed: number; changed: number }> {
+    const escaped = name.replaceAll("`", "``");
+    const document = await this.schema({ graph: this.#id, counts: false });
+    const elementTypes = document.element_types as {
+      nodes: Array<{
+        identifying_label: string;
+        labels: string[];
+        properties: Array<{ key: string; type: string }>;
+      }>;
+      relationships: Array<{ type: string; properties: Array<{ key: string; type: string }> }>;
+    };
+    const relationshipType = elementTypes.relationships.find((type) => type.type === name);
+    const isRelationship = relationshipType !== undefined;
+    // A new node carries every label its element type implies, because the
+    // engine enforces that a declared type's labels are all present.
+    const nodeLabels =
+      elementTypes.nodes.find((type) => type.identifying_label === name)?.labels ?? [name];
+
+    // The declared type is what the value has to become. JSON cannot say
+    // "22.0" — `22` and `22.0` serialise the same — so a FLOAT property would
+    // arrive as an integer and fail the type constraint. The peer is the only
+    // side that knows the declaration, so the coercion happens here.
+    const declaredTypes = new Map(
+      ((isRelationship ? relationshipType!.properties : elementTypes.nodes.find((type) => type.identifying_label === name)?.properties) ??
+        []).map((property) => [property.key, property.type.toUpperCase()]),
+    );
+    const value = (column: string): string => {
+      const parameter = `$${column}`;
+      switch (declaredTypes.get(column)) {
+        case "FLOAT":
+        case "DOUBLE":
+          return `toFloat(${parameter})`;
+        case "INTEGER":
+          return `toInteger(${parameter})`;
+        case "STRING":
+          return `toString(${parameter})`;
+        case "BOOLEAN":
+          return `toBoolean(${parameter})`;
+        default:
+          return parameter;
+      }
+    };
+
+    const at = (column: string): number => columns.findIndex((c) => c.name === column);
+    const properties = columns
+      .map((column, index) => ({ column, index }))
+      // `id`, `source` and `target` are the relation's identity, not the
+      // element's properties: a node's id is the engine's to assign.
+      .filter(({ column }) => !["id", "source", "target"].includes(column.name));
+    const assignments = (row: unknown[]): Record<string, unknown> =>
+      Object.fromEntries(properties.map(({ column, index }) => [column.name, row[index] ?? null]));
+    const setOf = (variable: string): string =>
+      properties.length === 0
+        ? ""
+        : " SET " +
+          properties
+            .map(({ column }) => `${variable}.\`${column.name.replaceAll("`", "``")}\` = ${value(column.name)}`)
+            .join(", ");
+
+    const run = async (statement: string, params: Record<string, unknown>): Promise<void> => {
+      const result = await this.query(statement, JSON.stringify(params), {
+        maxExecutionMs: RELATION_TIMEOUT_MS,
+      });
+      if (result.error) throw new Error(result.error.message);
+    };
+
+    for (const row of changes.added) {
+      if (isRelationship) {
+        const source = at("source");
+        const target = at("target");
+        await run(
+          `MATCH (a), (b) WHERE id(a) = $source AND id(b) = $target ` +
+            `CREATE (a)-[r:\`${escaped}\`]->(b)${setOf("r")}`,
+          { ...assignments(row), source: row[source] ?? null, target: row[target] ?? null },
+        );
+      } else {
+        const props = properties
+          .map(({ column }) => `\`${column.name.replaceAll("`", "``")}\`: ${value(column.name)}`)
+          .join(", ");
+        const labels = nodeLabels.map((label) => `:\`${label.replaceAll("`", "``")}\``).join("");
+        await run(`CREATE (n${labels} {${props}})`, assignments(row));
+      }
+    }
+
+    for (const row of changes.changed) {
+      const id = row[at("id")] ?? null;
+      if (isRelationship) {
+        await run(`MATCH ()-[r:\`${escaped}\`]->() WHERE id(r) = $id${setOf("r")}`, { ...assignments(row), id });
+      } else {
+        await run(`MATCH (n:\`${escaped}\`) WHERE id(n) = $id${setOf("n")}`, { ...assignments(row), id });
+      }
+    }
+
+    for (const row of changes.removed) {
+      const id = row[at("id")] ?? null;
+      if (isRelationship) await run(`MATCH ()-[r:\`${escaped}\`]->() WHERE id(r) = $id DELETE r`, { id });
+      else await run(`MATCH (n:\`${escaped}\`) WHERE id(n) = $id DETACH DELETE n`, { id });
+    }
+
+    return { added: changes.added.length, removed: changes.removed.length, changed: changes.changed.length };
   }
 
   async schema(options: { graph: string; counts: boolean }): Promise<SourceDocumentBase & Record<string, unknown>> {

@@ -17,6 +17,7 @@ is the contract behind it.
 | restore in place | yes | **no** (see below) | yes | yes — the module is reused, only the connection and images are replaced |
 | mount a peer's snapshot | no | no | no | **yes** — `ATTACH`, read-only or writable with write-back |
 | link a live peer | no | no | no | **yes** — `ATTACH ':memory:'` plus a relation fetched per statement |
+| apply a change set | **yes** — `SET`/`DELETE` by element id | **yes** — one transaction | **yes** — one statement at a time | **yes** — `?` placeholders |
 | publish a relation | **yes** — node and relationship types | **yes** — tables | **yes** — tables | **yes** — tables |
 | parameters | named (`{"n": 1}`) | positional (`[1]`, `$1` in the SQL) | positional (`[1]`) |
 | fold | WAL checkpoint + slot reclaim | `CHECKPOINT` | nothing to fold |
@@ -40,7 +41,8 @@ txBegin / txQuery / txCommit / txRollback / txCloseAll
 checkpoint() / storageBytes() / schema() / exportImage() / importImage() / close()
 attach?(name, bytes, {readOnly}) / flush?(name) / detach?(name) / attached?()
 relation?(name, {limit})
-catalog?(alias) / load?(alias, relation) / unload?(alias)
+catalog?(alias) / load?(alias, relation) / unload?(alias) / loaded?(alias, relation)
+apply?(name, columns, key, changes)
 ```
 
 An engine may suspend mid-statement — PGlite does, because its filesystem

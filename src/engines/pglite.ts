@@ -31,7 +31,7 @@ import fsBundleData from "../pglite-wasm/pglite.data";
 import seedData from "../pglite-wasm/seed.data";
 import callback1 from "../pglite-wasm/callback-1.wasm";
 import callback2 from "../pglite-wasm/callback-2.wasm";
-import { relationTypeOf, transferable } from "../federation.ts";
+import { POSTGRES_DIALECT, relationTypeOf, sqlChanges, transferable } from "../federation.ts";
 import { SqliteFilesystem, type PgliteStorage } from "./pglite-fs.ts";
 import { gunzip, gzip, restoreCluster, restoreFromStream, serializeCluster } from "./pglite-image.ts";
 import type {
@@ -40,6 +40,7 @@ import type {
   EngineResult,
   GraphEngine,
   QueryOptions,
+  RelationChanges,
   RelationRows,
   SourceDocumentBase,
 } from "./types.ts";
@@ -293,12 +294,42 @@ export class PgliteEngine implements GraphEngine {
     if (result.error) throw new Error(result.error.message);
     const names = columns.rows.map((column) => column.column_name);
     const rows = result.rows.slice(0, limit).map((row) => names.map((column) => transferable(row[column])));
+    const keys = await this.#pg.query<{ column_name: string }>(
+      `SELECT kcu.column_name
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu
+           ON kcu.constraint_name = tc.constraint_name AND kcu.table_schema = tc.table_schema
+        WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = $1 AND tc.table_name = $2
+        ORDER BY kcu.ordinal_position`,
+      [schema, tableName],
+    );
     return {
       name,
       columns: columns.rows.map((column) => ({ name: column.column_name, type: relationTypeOf(column.data_type) })),
+      key: keys.rows.map((row) => row.column_name),
       rows,
       truncated: result.rows.length > limit,
     };
+  }
+
+  /** Apply a change set inside one transaction: Postgres can, so it does. */
+  async apply(
+    name: string,
+    columns: RelationRows["columns"],
+    key: string[],
+    changes: RelationChanges,
+  ): Promise<{ added: number; removed: number; changed: number }> {
+    const plan = sqlChanges(POSTGRES_DIALECT, { name, columns, key }, changes);
+    if (plan.length === 0) return { added: 0, removed: 0, changed: 0 };
+    await this.#pg.exec("BEGIN");
+    try {
+      for (const { statement, params } of plan) await this.#pg.query(statement, params as never);
+      await this.#pg.exec("COMMIT");
+    } catch (error) {
+      await this.#pg.exec("ROLLBACK");
+      throw error;
+    }
+    return { added: changes.added.length, removed: changes.removed.length, changed: changes.changed.length };
   }
 
   async schema(options: { graph: string; counts: boolean }): Promise<SourceDocumentBase & Record<string, unknown>> {

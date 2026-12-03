@@ -23,13 +23,14 @@
  * is a substitute for a real read-only connection, and the engine says so.
  */
 
-import { relationTypeOf, transferable } from "../federation.ts";
+import { SQLITE_DIALECT, relationTypeOf, sqlChanges, transferable } from "../federation.ts";
 import type {
   EngineDescriptor,
   EngineResult,
   EngineError,
   GraphEngine,
   QueryOptions,
+  RelationChanges,
   RelationRows,
   SourceDocumentBase,
 } from "./types.ts";
@@ -369,16 +370,45 @@ export class SqliteEngine implements GraphEngine {
   async relation(name: string, options: { limit: number }): Promise<RelationRows> {
     if (!this.#tables().includes(name)) throw new Error(`sqlite: no table named ${JSON.stringify(name)}`);
     const limit = Math.max(1, Math.floor(options.limit));
-    const columns = this.#pragma(`pragma_table_info`, name).map((row) => ({
+    const info = this.#pragma(`pragma_table_info`, name);
+    const columns = info.map((row) => ({
       name: String(row.name),
       type: relationTypeOf(row.type === null || row.type === undefined ? null : String(row.type)),
     }));
+    // A composite key is ordered by its position in the key, not by its
+    // position in the table.
+    const key = info
+      .filter((row) => Number(row.pk ?? 0) > 0)
+      .sort((left, right) => Number(left.pk) - Number(right.pk))
+      .map((row) => String(row.name));
     const result = this.#run(`SELECT * FROM ${quoteIdent(name)} LIMIT ${limit + 1}`, []);
     if (result.error) throw new Error(result.error.message);
     const rows = result.rows
       .slice(0, limit)
       .map((row) => columns.map((column) => transferable(encodeValue(row[column.name]))));
-    return { name, columns, rows, truncated: result.rows.length > limit };
+    // `INTEGER PRIMARY KEY` is a rowid alias: SQLite fills it in, so a row may
+    // arrive without one.
+    const generated = key.length === 1 && /^integer$/i.test(String(info.find((row) => String(row.name) === key[0])?.type ?? ""));
+    return { name, columns, key, generated, rows, truncated: result.rows.length > limit };
+  }
+
+  /**
+   * Apply a change set, one statement per change.
+   *
+   * No transaction: the object's storage refuses explicit `BEGIN`, so a batch
+   * that fails part-way stays part-way. The host reports `atomic: false` for
+   * that, and a caller who needs it retries with an upsert.
+   */
+  async apply(
+    name: string,
+    columns: RelationRows["columns"],
+    key: string[],
+    changes: RelationChanges,
+  ): Promise<{ added: number; removed: number; changed: number }> {
+    for (const { statement, params } of sqlChanges(SQLITE_DIALECT, { name, columns, key }, changes)) {
+      this.#exec(statement, ...params);
+    }
+    return { added: changes.added.length, removed: changes.removed.length, changed: changes.changed.length };
   }
 
   #tables(): string[] {

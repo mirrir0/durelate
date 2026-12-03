@@ -94,14 +94,28 @@ connects. That is why the follower count is a join rather than a `count(*)`.
 
 ## The write-back
 
-The result goes back out the same way it came in, but not as SQL:
+The result goes back out the same way it came in, and in the same language:
 
-* **SQLite** — one `INSERT … ON CONFLICT DO UPDATE` applied once per row, in one
-  call. The upsert is not decoration: a SQLite peer cannot hold a transaction
-  across statements, so a batch that is interrupted has to be finishable by
-  retrying it rather than colliding with what already landed.
-* **Relate** — one `MATCH … SET p.spend, p.tier` applied once per row, in one
-  call. The graph can hold a transaction, so this one is all or nothing.
+```sql
+INSERT INTO warehouse.customer_scores (email, spend, orders, followers, tier)
+WITH spend AS (…), social AS (…), scores AS (…)
+SELECT email, spend, orders, followers, tier FROM scores
+ON CONFLICT (email) DO UPDATE SET spend = excluded.spend, tier = excluded.tier;
+
+UPDATE social.Person SET spend = s.spend, tier = s.tier
+FROM (… SELECT email, spend, tier FROM scores) s
+WHERE social.Person.email = s.email;
+```
+
+Both statements run in the analytics database, against tables it does not own.
+DuckDB cannot call out from inside a statement, so the host does the rest: after
+the statement returns, it re-reads what it loaded, diffs it against what is there
+now, and sends only the difference to the database that owns the rows. The
+warehouse receives inserts, updates and deletes; the graph receives `MATCH … SET`.
+
+The second statement is the interesting one. It is SQL, and what lands is Cypher
+— the graph's engine turns "these rows changed" into a `SET` on the node with
+that id, so neither database learns the other's language.
 
 Then the script joins the two write-backs to *each other*, live, and reports any
 disagreement. Both were written from the same rows in the same session, so a
@@ -110,12 +124,18 @@ what makes the check worth having.
 
 ## Three things worth knowing
 
-**A federated relation can be read but not written.** The relation is a table the
-host loaded into the DuckDB database, not a file the engine owns, so an `INSERT`
-into it has nowhere to go. A write is a call to the peer that owns the row. That
-is a real difference from the extension version, where `INSERT INTO
-warehouse.customer_scores` worked because SQLite was attached as a file — and it
-is the price of the peer keeping its own bytes.
+**The graph type has to be declared, and that is what makes it writable.** A
+relation's columns are the properties its rows carry, so `spend` and `tier` would
+not exist as columns until some node had them — and an `UPDATE` cannot name a
+column that does not exist. `graph.mjs` declares `Person` with those properties
+before seeding, which is the whole reason the second write-back works. It also
+means every node carries the implied label the declaration names, which is why
+the seed creates `:Person:Entity`.
+
+**A relation with no key is read-only.** The write-back is a diff, and a diff
+needs to know which row it is looking at. A graph node's key is its id, a table's
+is its primary key. Add a table without one to the warehouse and it can be read
+through the link and not written through it — refused, not guessed.
 
 **Nothing is installed.** The extension version downloads DuckDB's `sqlite`
 scanner on first use and needs a locally built `relate.duckdb_extension`; here

@@ -125,11 +125,18 @@ const main = async () => {
     );
 
     // ---- write the result back into both ----------------------------------
+    //
+    // Both are one SQL statement. The warehouse one is an `INSERT … SELECT` and
+    // the graph one is an `UPDATE`; neither is executed by the peer, because a
+    // federated relation is a table this database holds. What reaches the owner
+    // is the difference, applied there in that engine's own dialect.
     rule("Write back");
-    const toWarehouse = await analytics.publishToSqlite(scores);
-    const toGraph = await analytics.publishToGraph(scores);
-    process.stdout.write(`  SQLite  upsert into warehouse.customer_scores      → ${toWarehouse} rows\n`);
-    process.stdout.write(`  Relate  MATCH (p:Person {email: …}) SET p.spend, p.tier → ${toGraph} nodes\n`);
+    await analytics.publishToSqlite();
+    await analytics.publishToGraph();
+    const warehouseRows = await warehouse.scoreCount();
+    const graphRows = await graph.scoredCount();
+    process.stdout.write(`  SQLite  INSERT … SELECT into warehouse.customer_scores → ${warehouseRows} rows\n`);
+    process.stdout.write(`  Relate  UPDATE social.Person SET spend, tier       → ${graphRows} nodes\n`);
 
     // ---- and prove it, from each side's own client -------------------------
     rule("Read back with SQL, from the warehouse");
