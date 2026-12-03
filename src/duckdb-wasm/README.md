@@ -47,22 +47,61 @@ Building it ourselves gives us three things the package cannot: no worker, no
 fetch (the module arrives as a `WebAssembly.Module` binding and is instantiated
 with it), and 3 MB less to download.
 
-## What works, and what does not
+## What works
 
 `src/duckdb-wasm/bindings.ts` drives the module in-thread: `open`, `query`
 (Arrow IPC out), SQL errors as messages, and a filesystem shim in which DuckDB
-reads and writes the database through the host's own map of buffers.
+reads and writes the database through the host's own map of buffers. A snapshot
+is a file set — the database plus its write-ahead log, checkpointed so the log
+is empty — and it round-trips, repeatedly.
 
-Durability does not work yet, and the reason is specific: this build keeps the
-database's blocks in the write-ahead log — `pragma_database_size()` reports
-`total_blocks: 0` — and neither `CHECKPOINT`, `PRAGMA force_checkpoint`, nor a
-destroy/reopen cycle makes DuckDB write the file. A snapshot of the file set
-therefore restores empty. `test/workerd/duckdb.test.ts` has the round-trip test
-skipped rather than quietly passing over it.
+Measured in workerd (20 000 rows, `id BIGINT` + `name VARCHAR`):
 
-Cost of the module in the test suite: bundling it takes the vitest transform
-about five minutes, because the 26 MB binary is inlined per run. That is why the
-DuckDB test file is worth keeping separate from the rest of the suite.
+| | |
+|---|---|
+| instantiate the module | 6 ms |
+| open a database | 118 ms |
+| insert 20 000 rows | 52 ms |
+| full scan | 8 ms |
+| checkpoint + snapshot | 26 ms for 885 KB |
+| restore (new module, open, count) | 64 ms |
+
+## The one thing that made durability work
+
+`useDirectIO: true` when opening. Without it, a checkpoint writes its data
+blocks and then **loses the header block**: the write lands in a page-buffer
+frame that `duckdb_web_flush_files` never writes back, so the file on disk still
+describes the database as it was when it was opened. Everything *looked* right —
+`CHECKPOINT` returned success, the data blocks were written, the write-ahead log
+was marked and closed — and a restored snapshot came back empty.
+
+With direct IO the buffered filesystem bypasses the page buffer, so every write
+reaches this host as it happens and the header block arrives at offset 4096
+during the checkpoint. It is also the mode that matches how the host works: the
+buffer map is the storage, and a second cache in between can only disagree with
+it.
+
+The cost is the page cache and readahead DuckDB would otherwise keep in wasm.
+The numbers above say it is not a problem at this scale; it is worth measuring
+again against a few hundred megabytes, where page-cache reuse matters more.
+
+## Debugging notes
+
+Three things cost most of the time here, in case they come up again:
+
+- **`EMSCRIPTEN` vs `__EMSCRIPTEN__`.** Emscripten 6 dropped the bare macro.
+  `lib/include/duckdb/web/environment.h` picks `Environment::WEB` vs `NATIVE`
+  with it, so the module compiled as a *native* build and reached for a
+  filesystem that does not exist — which surfaces as `Function not implemented`
+  from `local_file_system.cpp`, i.e. as a missing syscall rather than a missing
+  macro.
+- **`duckdb_web_connect` returns its handle directly**, not through the response
+  struct. Reading the struct for it gets whatever the previous call left on the
+  stack: in Node a plausible pointer that happens to work, in workerd a parser
+  error from a connection that is not a connection.
+- **The existence probe must answer "no such file".** `WebFileSystem` caches the
+  first handle it is given for a path, so answering the read-only probe pins a
+  read-only handle for the file DuckDB is about to write.
 
 ## Patches
 

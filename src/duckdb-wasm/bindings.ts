@@ -67,6 +67,7 @@ export class DuckDBError extends Error {
 export interface DuckDBConfig {
   path?: string;
   accessMode?: number;
+  useDirectIO?: boolean;
   query?: {
     castBigIntToDouble?: boolean;
     castTimestampToDate?: boolean;
@@ -334,10 +335,20 @@ export class DuckDB {
   open(path: string): void {
     this.#files.primary = path;
     const response = callSRet(this.#mod, "duckdb_web_open", ["string"], [
-      // `READ_WRITE` explicitly: DuckDB opens every path that is not `:memory:`
-      // read-only by default, which is the right default for a query engine and
-      // the wrong one for a database.
-      JSON.stringify({ path, accessMode: ACCESS_MODE_READ_WRITE } satisfies DuckDBConfig),
+      JSON.stringify({
+        path,
+        // DuckDB opens every path that is not `:memory:` read-only by default,
+        // which is the right default for a query engine and the wrong one for a
+        // database.
+        accessMode: ACCESS_MODE_READ_WRITE,
+        // Bypass DuckDB's page buffer, so every write reaches this host's
+        // storage as it happens. Through the page buffer a checkpoint writes its
+        // data blocks and then *loses the header block* — it sits in a cached
+        // frame that `duckdb_web_flush_files` does not write back — so the file
+        // on disk still describes the database as it was when it was opened, and
+        // a restored snapshot comes back empty. See `snapshot` below.
+        useDirectIO: true,
+      } satisfies DuckDBConfig),
     ]);
     if (response.status !== STATUS_SUCCESS) throw new DuckDBError(readString(this.#mod, response));
     dropResponse(this.#mod);
@@ -365,20 +376,20 @@ export class DuckDB {
    * {@link Files.write}, so after a {@link flush} the map *is* the file set.
    */
   /**
-   * The database's files, as bytes, keyed by name.
+   * The database's files, as bytes, keyed by name — the unit of durability.
+   *
+   * A database is not one file: DuckDB keeps a write-ahead log beside it and
+   * holds new data there until a checkpoint folds it into the database file. So
+   * a snapshot checkpoints first, and the result is a file set with an empty
+   * log.
    *
    * Not `duckdb_web_copy_file_to_buffer`, which opens the file again and is
    * refused while the database holds its write lock ("File is already locked
-   * exclusively"). Every write lands in the map behind {@link Files.write}, so
-   * after a {@link flush} the map is what DuckDB believes is on disk.
-   *
-   * It is not yet a *durable* snapshot. This build keeps the database's blocks
-   * in the write-ahead log — `pragma_database_size()` reports `total_blocks: 0`
-   * — and `CHECKPOINT`, `PRAGMA force_checkpoint` and a destroy/reopen cycle
-   * all leave the file unchanged, so a restored file set comes back empty. See
-   * the README's limits section.
+   * exclusively"). It is also unnecessary: with direct IO every write lands in
+   * the map behind {@link Files.write}, so the map *is* what is on disk.
    */
   snapshot(): Record<string, Uint8Array> {
+    this.query("CHECKPOINT");
     this.flush();
     return Object.fromEntries(this.#files.images);
   }

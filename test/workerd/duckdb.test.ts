@@ -32,13 +32,7 @@ describe("duckdb wasm", () => {
       db.close();
   });
 
-  // Not skipped because it is hard: skipped because it does not work yet, and a
-  // test that passes over a broken round-trip would be worse than none. This
-  // build keeps the database's blocks in the write-ahead log
-  // (`pragma_database_size()` reports `total_blocks: 0`) and none of
-  // `CHECKPOINT`, `PRAGMA force_checkpoint` or a destroy/reopen cycle makes it
-  // write the file, so the file set restores empty. See src/duckdb-wasm/README.md.
-  it.skip("round-trips a database through a registered buffer", { timeout: 120_000 }, async () => {
+  it("round-trips a database through a snapshot", { timeout: 120_000 }, async () => {
       const first = await DuckDB.create();
       first.open("graph.duckdb");
       first.query("CREATE TABLE person (id INTEGER, name VARCHAR)");
@@ -47,7 +41,10 @@ describe("duckdb wasm", () => {
       first.close();
 
       expect(Object.keys(files)).toContain("graph.duckdb");
-      expect(files["graph.duckdb"]!.byteLength).toBeGreaterThan(0);
+      // A checkpointed snapshot has nothing left in the log, which is what makes
+      // the file set self-contained.
+      expect(files["graph.duckdb.wal"]?.byteLength ?? 0).toBeLessThan(512);
+      expect(files["graph.duckdb"]!.byteLength).toBeGreaterThan(12288);
 
       const second = await DuckDB.create();
       second.restore(files);
@@ -56,6 +53,36 @@ describe("duckdb wasm", () => {
       expect(names).toEqual(["name"]);
       expect(rows).toEqual([["ada"], ["grace"]]);
       second.close();
+  });
+
+  it("survives repeated folds", { timeout: 120_000 }, async () => {
+    const open = async (files?: Record<string, Uint8Array>) => {
+      const db = await DuckDB.create();
+      if (files) db.restore(files);
+      db.open("graph.duckdb");
+      return db;
+    };
+
+    const first = await open();
+    first.query("CREATE TABLE person (id INTEGER, name VARCHAR)");
+    first.query("INSERT INTO person VALUES (1, 'ada')");
+    const afterFirst = first.snapshot();
+    first.close();
+
+    // Write into the restored database and fold again: a fold that only works
+    // on a fresh database is not durability.
+    const second = await open(afterFirst);
+    second.query("INSERT INTO person VALUES (2, 'grace')");
+    const afterSecond = second.snapshot();
+    second.close();
+
+    const third = await open(afterSecond);
+    const { rows } = decode(third.query("SELECT id, name FROM person ORDER BY id"));
+    expect(rows).toEqual([
+      [1, "ada"],
+      [2, "grace"],
+    ]);
+    third.close();
   });
 
   it("reports a SQL error as a message, not a crash", { timeout: 120_000 }, async () => {
