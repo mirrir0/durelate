@@ -203,6 +203,38 @@ function callSRet(
   }
 }
 
+/**
+ * The same calling convention, for an export that may suspend.
+ *
+ * JSPI turns a suspending export into a promise, so the response buffer is only
+ * complete once the promise settles. The stack frame is held across the await
+ * for that reason: the wasm stack is preserved through a suspension, and
+ * restoring early would let another call overwrite the response.
+ */
+async function callSRetAsync(
+  mod: DuckDBWasmModule,
+  name: string,
+  argTypes: string[],
+  args: unknown[],
+): Promise<Response> {
+  const stack = mod.stackSave();
+  try {
+    const response = mod.stackAlloc(RESPONSE_BYTES);
+    const pending = mod.ccall(name, null, ["number", ...argTypes], [response, ...args]) as unknown;
+    if (pending && typeof (pending as { then?: unknown }).then === "function") {
+      await (pending as Promise<unknown>);
+    }
+    const view = new DataView(mod.HEAPU8.buffer, response, RESPONSE_BYTES);
+    return {
+      status: view.getFloat64(0, true),
+      data: view.getFloat64(8, true),
+      size: view.getFloat64(16, true),
+    };
+  } finally {
+    mod.stackRestore(stack);
+  }
+}
+
 /** Read a string out of the response buffer and release it. */
 function readString(mod: DuckDBWasmModule, response: Response): string {
   const bytes = copyOut(mod, response);
@@ -830,6 +862,31 @@ export class DuckDB {
   }
 
   /** Tear the connection down. */
+  /**
+   * Run a statement on the entry point that may suspend on asynchronous I/O.
+   *
+   * DuckDB's HTTP client is synchronous, and a Worker has nothing to block on.
+   * JSPI suspends the wasm stack instead: the statement continues when the
+   * response arrives, and this promise settles when it finishes.
+   *
+   * Only statements that can reach the network need this. Everything else should
+   * use {@link query}, which stays synchronous.
+   */
+  async queryAsync(sql: string): Promise<Uint8Array> {
+    const response = await callSRetAsync(this.#mod, "duckdb_web_query_run_async", ["number", "string"], [
+      this.#connection,
+      sql,
+    ]);
+    if (response.status === STATUS_SUCCESS) return copyOut(this.#mod, response);
+    if (response.status > STATUS_SUCCESS && response.status < STATUS_RETRY) {
+      throw new DuckDBError(readString(this.#mod, response));
+    }
+    dropResponse(this.#mod);
+    throw new DuckDBError(
+      response.status === STATUS_RETRY ? "duckdb: query is still running" : `duckdb: status ${response.status}`,
+    );
+  }
+
   close(): void {
     if (!this.#connection) return;
     this.#mod.ccall("duckdb_web_disconnect", null, ["number"], [this.#connection]);

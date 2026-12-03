@@ -75,7 +75,7 @@ var DuckDB = (() => {
             Module["HEAPU8"] = HEAPU8 = new Uint8Array(b);
             Module["HEAP32"] = HEAP32 = new Int32Array(b);
             HEAPU32 = new Uint32Array(b);
-            Module["HEAPF64"] = HEAPF64 = new Float64Array(b);
+            Module["HEAPF64"] = new Float64Array(b);
             HEAP64 = new BigInt64Array(b)
         }
 
@@ -90,7 +90,7 @@ var DuckDB = (() => {
 
         function initRuntime() {
             runtimeInitialized = true;
-            wasmExports["ka"]()
+            wasmExports["__wasm_call_ctors"]()
         }
 
         function postRun() {
@@ -153,8 +153,10 @@ var DuckDB = (() => {
         }
 
         function getWasmImports() {
+            Asyncify.instrumentWasmImports(wasmImports);
             var imports = {
-                a: wasmImports
+                env: wasmImports,
+                wasi_snapshot_preview1: wasmImports
             };
             return imports
         }
@@ -172,8 +174,6 @@ var DuckDB = (() => {
         var onPostRuns = [];
         var onPreRuns = [];
         var noExitRuntime = true;
-        var bigintToI53Checked = num => num < -9007199254740992 || num > 9007199254740992 ? NaN : Number(num);
-        var getWasmTableEntry = funcPtr => wasmTable.get(funcPtr);
         var UTF8Decoder = new TextDecoder;
         var findStringEnd = (heapOrArray, idx, maxBytesToRead, ignoreNul) => {
             var maxIdx = idx + maxBytesToRead;
@@ -187,6 +187,16 @@ var DuckDB = (() => {
             if (!ptr) return "";
             var end = findStringEnd(HEAPU8, ptr, maxBytesToRead, ignoreNul);
             return UTF8Decoder.decode(HEAPU8.subarray(ptr >>> 0, end >>> 0))
+        };
+        var bigintToI53Checked = num => num < -9007199254740992 || num > 9007199254740992 ? NaN : Number(num);
+        var wasmTableMirror = [];
+        var getWasmTableEntry = funcPtr => {
+            var func = wasmTableMirror[funcPtr];
+            if (!func) {
+                wasmTableMirror[funcPtr] = func = wasmTable.get(funcPtr);
+                if (Asyncify.isAsyncExport(func)) wasmTableMirror[funcPtr] = func = Asyncify.makeAsyncFunction(func)
+            }
+            return func
         };
         var SYSCALLS = {
             varargs: void 0,
@@ -259,24 +269,6 @@ var DuckDB = (() => {
         var _emscripten_date_now = () => Date.now();
         var checkWasiClock = clock_id => clock_id >= 0 && clock_id <= 3;
         var HEAP64;
-        var readEmAsmArgsArray = [];
-        var HEAPF64;
-        var readEmAsmArgs = (sigPtr, buf) => {
-            readEmAsmArgsArray.length = 0;
-            var ch;
-            while (ch = HEAPU8[sigPtr++ >>> 0]) {
-                var wide = ch != 105;
-                wide &= ch != 112;
-                buf += wide && buf % 8 ? 4 : 0;
-                readEmAsmArgsArray.push(ch == 112 ? HEAPU32[buf >>> 2 >>> 0] : ch == 106 ? HEAP64[buf >>> 3 >>> 0] : ch == 105 ? HEAP32[buf >>> 2 >>> 0] : HEAPF64[buf >>> 3 >>> 0]);
-                buf += wide ? 8 : 4
-            }
-            return readEmAsmArgsArray
-        };
-        var runEmAsmFunction = (code, sigPtr, argbuf) => {
-            var args = readEmAsmArgs(sigPtr, argbuf);
-            return ASM_CONSTS[code](...args)
-        };
         var getHeapMax = () => 4294901760;
         var alignMemory = (size, alignment) => Math.ceil(size / alignment) * alignment;
         var growMemory = size => {
@@ -366,6 +358,44 @@ var DuckDB = (() => {
             if (e instanceof ExitStatus || e == "unwind") return EXITSTATUS;
             quit_(1, e)
         };
+        var Asyncify = {
+            instrumentWasmImports(imports) {
+                var importPattern = /^(invoke_.*|__asyncjs__.*)$/;
+                for (let [x, original] of Object.entries(imports))
+                    if (typeof original === "function") {
+                        let isAsyncifyImport = original.isAsync || importPattern.test(x);
+                        if (isAsyncifyImport) imports[x] = original = new WebAssembly.Suspending(original)
+                    }
+            },
+            instrumentWasmExports(exports) {
+                var exportPattern = /^(duckdb_web_query_run_async|main|__main_argc_argv)$/;
+                Asyncify.asyncExports = new Set;
+                var ret = {};
+                for (let [x, original] of Object.entries(exports))
+                    if (typeof original === "function") {
+                        let isAsyncifyExport = exportPattern.test(x);
+                        if (isAsyncifyExport) {
+                            Asyncify.asyncExports.add(original);
+                            original = Asyncify.makeAsyncFunction(original)
+                        }
+                        ret[x] = original
+                    } else ret[x] = original;
+                return ret
+            },
+            asyncExports: null,
+            isAsyncExport(func) {
+                return Asyncify.asyncExports?.has(func)
+            },
+            handleAsync: async startAsync => {
+                try {
+                    return await startAsync()
+                } finally {}
+            },
+            handleSleep: startAsync => Asyncify.handleAsync(() => new Promise(startAsync)),
+            makeAsyncFunction(original) {
+                return WebAssembly.promising(original)
+            }
+        };
         var getCFunc = ident => {
             var func = Module["_" + ident];
             return func
@@ -395,7 +425,7 @@ var DuckDB = (() => {
         Module["stackSave"] = stackSave;
         Module["stackRestore"] = stackRestore;
         Module["stackAlloc"] = stackAlloc;
-        Module["ccall"] = (ident, returnType, argTypes, args) => {
+        Module["ccall"] = (ident, returnType, argTypes, args, opts) => {
             var toC = {
                 string: str => {
                     var ret = 0;
@@ -427,10 +457,14 @@ var DuckDB = (() => {
                     } else cArgs[i] = args[i]
                 }
             var ret = func(...cArgs);
-            ret = function(ret) {
+
+            function onDone(ret) {
                 if (stack) stackRestore(stack);
                 return convertReturnValue(ret)
-            }(ret);
+            }
+            var asyncMode = opts?.async;
+            if (asyncMode) return ret.then(onDone);
+            ret = onDone(ret);
             return ret
         };
         Module["stringToUTF8"] = stringToUTF8;
@@ -438,604 +472,211 @@ var DuckDB = (() => {
         Module["stringToUTF8"] = stringToUTF8;
         Module["lengthBytesUTF8"] = lengthBytesUTF8;
         Module["stackAlloc"] = stackAlloc;
-        var ASM_CONSTS = {
-            2636584: ($0, $1, $2, $3) => {
-                var url = UTF8ToString($0);
-                var H8 = new Uint8Array(wasmMemory.buffer);
-                var H32 = new Int32Array(wasmMemory.buffer);
-                if (typeof XMLHttpRequest === "undefined") return 0;
-                const xhr = new XMLHttpRequest;
-                if (false) url = "https://" + url.substr(7);
-                xhr.open(UTF8ToString($3), url, false);
-                xhr.responseType = "arraybuffer";
-                var i = 0;
-                var len = $1;
-                while (i < len * 2) {
-                    var ptr1 = H32[$2 / 4 + i];
-                    var ptr2 = H32[$2 / 4 + i + 1];
-                    try {
-                        var z = encodeURI(UTF8ToString(ptr1));
-                        if (z === "Host") z = "X-Host-Override";
-                        if (z === "User-Agent");
-                        else if (z.toLowerCase() === "authorization") xhr.setRequestHeader(z, UTF8ToString(ptr2));
-                        else xhr.setRequestHeader(z, encodeURI(UTF8ToString(ptr2)))
-                    } catch (error) {
-                        console.warn("Error while performing XMLHttpRequest.setRequestHeader()", error)
-                    }
-                    i += 2
-                }
-                try {
-                    xhr.send(null)
-                } catch {
-                    return 0
-                }
-                if (xhr.status === 0) return 0;
-                var uInt8Array = xhr.response;
-                if (!uInt8Array) uInt8Array = new ArrayBuffer(0);
-                len = uInt8Array.byteLength;
-                var fileOnWasmHeap = _malloc(len + 8);
-                H8 = new Uint8Array(wasmMemory.buffer);
-                var properArray = new Uint8Array(uInt8Array);
-                for (var iii = 0; iii < len; iii++) H8[iii + fileOnWasmHeap + 8] = properArray[iii];
-                var LEN123 = new Uint8Array(4);
-                LEN123[0] = len % 256;
-                len -= LEN123[0];
-                len /= 256;
-                LEN123[1] = len % 256;
-                len -= LEN123[1];
-                len /= 256;
-                LEN123[2] = len % 256;
-                len -= LEN123[2];
-                len /= 256;
-                LEN123[3] = len % 256;
-                len -= LEN123[3];
-                len /= 256;
-                H8.set(LEN123, fileOnWasmHeap + 4);
-                var headers = Uint8Array.from(Array.from(xhr.getAllResponseHeaders()).map(letter => letter.charCodeAt(0)));
-                len = headers.byteLength;
-                var headersOnWasmHeap = _malloc(len + 8);
-                H8 = new Uint8Array(wasmMemory.buffer);
-                for (iii = 0; iii < len; iii++) H8[iii + headersOnWasmHeap + 8] = headers[iii];
-                LEN123 = new Uint8Array(4);
-                LEN123[0] = len % 256;
-                len -= LEN123[0];
-                len /= 256;
-                LEN123[1] = len % 256;
-                len -= LEN123[1];
-                len /= 256;
-                LEN123[2] = len % 256;
-                len -= LEN123[2];
-                len /= 256;
-                LEN123[3] = len % 256;
-                len -= LEN123[3];
-                len /= 256;
-                H8.set(LEN123, headersOnWasmHeap + 4);
-                var st123 = xhr.status;
-                var STAT123 = new Uint8Array(4);
-                STAT123[0] = st123 % 256;
-                st123 -= STAT123[0];
-                st123 /= 256;
-                STAT123[1] = st123 % 256;
-                st123 -= STAT123[1];
-                st123 /= 256;
-                STAT123[2] = st123 % 256;
-                st123 -= STAT123[2];
-                st123 /= 256;
-                STAT123[3] = st123 % 256;
-                H8.set(STAT123, headersOnWasmHeap + 0);
-                len = headersOnWasmHeap;
-                LEN123 = new Uint8Array(4);
-                LEN123[0] = len % 256;
-                len -= LEN123[0];
-                len /= 256;
-                LEN123[1] = len % 256;
-                len -= LEN123[1];
-                len /= 256;
-                LEN123[2] = len % 256;
-                len -= LEN123[2];
-                len /= 256;
-                LEN123[3] = len % 256;
-                len -= LEN123[3];
-                len /= 256;
-                H8.set(LEN123, fileOnWasmHeap);
-                return fileOnWasmHeap
-            },
-            2639333: ($0, $1, $2, $3, $4, $5) => {
-                var url = UTF8ToString($0);
-                var H8 = new Uint8Array(wasmMemory.buffer);
-                var H32 = new Int32Array(wasmMemory.buffer);
-                if (typeof XMLHttpRequest === "undefined") return 0;
-                const xhr = new XMLHttpRequest;
-                if (false) url = "https://" + url.substr(7);
-                xhr.open(UTF8ToString($3), url, false);
-                xhr.responseType = "arraybuffer";
-                var i = 0;
-                var len = $1;
-                var hasContentType = false;
-                while (i < len * 2) {
-                    var ptr1 = H32[$2 / 4 + i];
-                    var ptr2 = H32[$2 / 4 + i + 1];
-                    try {
-                        var z = encodeURI(UTF8ToString(ptr1));
-                        if (z === "Host") z = "X-Host-Override";
-                        if (z.toLowerCase() === "content-type") hasContentType = true;
-                        if (z === "User-Agent");
-                        else if (z.toLowerCase() === "authorization") xhr.setRequestHeader(z, UTF8ToString(ptr2));
-                        else xhr.setRequestHeader(z, encodeURI(UTF8ToString(ptr2)))
-                    } catch (error) {
-                        console.warn("Error while performing XMLHttpRequest.setRequestHeader()", error)
-                    }
-                    i += 2
-                }
-                if (!hasContentType) try {
-                    xhr.setRequestHeader("Content-Type", "application/octet-stream")
-                } catch (error) {}
-                try {
-                    var post_payload = new Uint8Array($5);
-                    for (var iii = 0; iii < $5; iii++) post_payload[iii] = H8[iii + $4];
-                    xhr.send(post_payload)
-                } catch {
-                    return 0
-                }
-                if (xhr.status === 0) return 0;
-                var uInt8Array = xhr.response;
-                if (!uInt8Array) uInt8Array = new ArrayBuffer(0);
-                len = uInt8Array.byteLength;
-                var fileOnWasmHeap = _malloc(len + 8);
-                H8 = new Uint8Array(wasmMemory.buffer);
-                var properArray = new Uint8Array(uInt8Array);
-                for (iii = 0; iii < len; iii++) H8[iii + fileOnWasmHeap + 8] = properArray[iii];
-                var LEN123 = new Uint8Array(4);
-                LEN123[0] = len % 256;
-                len -= LEN123[0];
-                len /= 256;
-                LEN123[1] = len % 256;
-                len -= LEN123[1];
-                len /= 256;
-                LEN123[2] = len % 256;
-                len -= LEN123[2];
-                len /= 256;
-                LEN123[3] = len % 256;
-                len -= LEN123[3];
-                len /= 256;
-                H8.set(LEN123, fileOnWasmHeap + 4);
-                var headers = Uint8Array.from(Array.from(xhr.getAllResponseHeaders()).map(letter => letter.charCodeAt(0)));
-                len = headers.byteLength;
-                var headersOnWasmHeap = _malloc(len + 8);
-                H8 = new Uint8Array(wasmMemory.buffer);
-                for (iii = 0; iii < len; iii++) H8[iii + headersOnWasmHeap + 8] = headers[iii];
-                LEN123 = new Uint8Array(4);
-                LEN123[0] = len % 256;
-                len -= LEN123[0];
-                len /= 256;
-                LEN123[1] = len % 256;
-                len -= LEN123[1];
-                len /= 256;
-                LEN123[2] = len % 256;
-                len -= LEN123[2];
-                len /= 256;
-                LEN123[3] = len % 256;
-                len -= LEN123[3];
-                len /= 256;
-                H8.set(LEN123, headersOnWasmHeap + 4);
-                var st123 = xhr.status;
-                var STAT123 = new Uint8Array(4);
-                STAT123[0] = st123 % 256;
-                st123 -= STAT123[0];
-                st123 /= 256;
-                STAT123[1] = st123 % 256;
-                st123 -= STAT123[1];
-                st123 /= 256;
-                STAT123[2] = st123 % 256;
-                st123 -= STAT123[2];
-                st123 /= 256;
-                STAT123[3] = st123 % 256;
-                H8.set(STAT123, headersOnWasmHeap + 0);
-                len = headersOnWasmHeap;
-                LEN123 = new Uint8Array(4);
-                LEN123[0] = len % 256;
-                len -= LEN123[0];
-                len /= 256;
-                LEN123[1] = len % 256;
-                len -= LEN123[1];
-                len /= 256;
-                LEN123[2] = len % 256;
-                len -= LEN123[2];
-                len /= 256;
-                LEN123[3] = len % 256;
-                len -= LEN123[3];
-                len /= 256;
-                H8.set(LEN123, fileOnWasmHeap);
-                return fileOnWasmHeap
-            },
-            2642409: ($0, $1, $2, $3) => {
-                var url = UTF8ToString($0);
-                var H8 = new Uint8Array(wasmMemory.buffer);
-                var H32 = new Int32Array(wasmMemory.buffer);
-                if (typeof XMLHttpRequest === "undefined") return 0;
-                const xhr = new XMLHttpRequest;
-                if (false) url = "https://" + url.substr(7);
-                xhr.open(UTF8ToString($3), url, false);
-                xhr.responseType = "arraybuffer";
-                var i = 0;
-                var len = $1;
-                while (i < len * 2) {
-                    var ptr1 = H32[$2 / 4 + i];
-                    var ptr2 = H32[$2 / 4 + i + 1];
-                    try {
-                        var z = encodeURI(UTF8ToString(ptr1));
-                        if (z === "Host") z = "X-Host-Override";
-                        if (z === "User-Agent");
-                        else if (z.toLowerCase() === "authorization") xhr.setRequestHeader(z, UTF8ToString(ptr2));
-                        else xhr.setRequestHeader(z, encodeURI(UTF8ToString(ptr2)))
-                    } catch (error) {
-                        console.warn("Error while performing XMLHttpRequest.setRequestHeader()", error)
-                    }
-                    i += 2
-                }
-                try {
-                    xhr.send(null)
-                } catch {
-                    return 0
-                }
-                if (xhr.status === 0) return 0;
-                var uInt8Array = xhr.response;
-                if (!uInt8Array) uInt8Array = new ArrayBuffer(0);
-                len = uInt8Array.byteLength;
-                var fileOnWasmHeap = _malloc(len + 8);
-                H8 = new Uint8Array(wasmMemory.buffer);
-                var properArray = new Uint8Array(uInt8Array);
-                for (var iii = 0; iii < len; iii++) H8[iii + fileOnWasmHeap + 8] = properArray[iii];
-                var LEN123 = new Uint8Array(4);
-                LEN123[0] = len % 256;
-                len -= LEN123[0];
-                len /= 256;
-                LEN123[1] = len % 256;
-                len -= LEN123[1];
-                len /= 256;
-                LEN123[2] = len % 256;
-                len -= LEN123[2];
-                len /= 256;
-                LEN123[3] = len % 256;
-                len -= LEN123[3];
-                len /= 256;
-                H8.set(LEN123, fileOnWasmHeap + 4);
-                var headers = Uint8Array.from(Array.from(xhr.getAllResponseHeaders()).map(letter => letter.charCodeAt(0)));
-                len = headers.byteLength;
-                var headersOnWasmHeap = _malloc(len + 8);
-                H8 = new Uint8Array(wasmMemory.buffer);
-                for (iii = 0; iii < len; iii++) H8[iii + headersOnWasmHeap + 8] = headers[iii];
-                LEN123 = new Uint8Array(4);
-                LEN123[0] = len % 256;
-                len -= LEN123[0];
-                len /= 256;
-                LEN123[1] = len % 256;
-                len -= LEN123[1];
-                len /= 256;
-                LEN123[2] = len % 256;
-                len -= LEN123[2];
-                len /= 256;
-                LEN123[3] = len % 256;
-                len -= LEN123[3];
-                len /= 256;
-                H8.set(LEN123, headersOnWasmHeap + 4);
-                var st123 = xhr.status;
-                var STAT123 = new Uint8Array(4);
-                STAT123[0] = st123 % 256;
-                st123 -= STAT123[0];
-                st123 /= 256;
-                STAT123[1] = st123 % 256;
-                st123 -= STAT123[1];
-                st123 /= 256;
-                STAT123[2] = st123 % 256;
-                st123 -= STAT123[2];
-                st123 /= 256;
-                STAT123[3] = st123 % 256;
-                H8.set(STAT123, headersOnWasmHeap + 0);
-                len = headersOnWasmHeap;
-                LEN123 = new Uint8Array(4);
-                LEN123[0] = len % 256;
-                len -= LEN123[0];
-                len /= 256;
-                LEN123[1] = len % 256;
-                len -= LEN123[1];
-                len /= 256;
-                LEN123[2] = len % 256;
-                len -= LEN123[2];
-                len /= 256;
-                LEN123[3] = len % 256;
-                len -= LEN123[3];
-                len /= 256;
-                H8.set(LEN123, fileOnWasmHeap);
-                return fileOnWasmHeap
-            },
-            2645158: ($0, $1, $2, $3) => {
-                var url = UTF8ToString($0);
-                var H8 = new Uint8Array(wasmMemory.buffer);
-                var H32 = new Int32Array(wasmMemory.buffer);
-                if (typeof XMLHttpRequest === "undefined") return 0;
-                const xhr = new XMLHttpRequest;
-                if (false) url = "https://" + url.substr(7);
-                xhr.open(UTF8ToString($3), url, false);
-                xhr.responseType = "arraybuffer";
-                var i = 0;
-                var len = $1;
-                while (i < len * 2) {
-                    var ptr1 = H32[$2 / 4 + i];
-                    var ptr2 = H32[$2 / 4 + i + 1];
-                    try {
-                        var z = encodeURI(UTF8ToString(ptr1));
-                        if (z === "Host") z = "X-Host-Override";
-                        if (z === "User-Agent");
-                        else if (z.toLowerCase() === "authorization") xhr.setRequestHeader(z, UTF8ToString(ptr2));
-                        else xhr.setRequestHeader(z, encodeURI(UTF8ToString(ptr2)))
-                    } catch (error) {
-                        console.warn("Error while performing XMLHttpRequest.setRequestHeader()", error)
-                    }
-                    i += 2
-                }
-                try {
-                    xhr.send(null)
-                } catch {
-                    return 0
-                }
-                if (xhr.status === 0) return 0;
-                var uInt8Array = xhr.response;
-                if (!uInt8Array) uInt8Array = new ArrayBuffer(0);
-                len = uInt8Array.byteLength;
-                var fileOnWasmHeap = _malloc(len + 8);
-                H8 = new Uint8Array(wasmMemory.buffer);
-                var properArray = new Uint8Array(uInt8Array);
-                for (var iii = 0; iii < len; iii++) H8[iii + fileOnWasmHeap + 8] = properArray[iii];
-                var LEN123 = new Uint8Array(4);
-                LEN123[0] = len % 256;
-                len -= LEN123[0];
-                len /= 256;
-                LEN123[1] = len % 256;
-                len -= LEN123[1];
-                len /= 256;
-                LEN123[2] = len % 256;
-                len -= LEN123[2];
-                len /= 256;
-                LEN123[3] = len % 256;
-                len -= LEN123[3];
-                len /= 256;
-                H8.set(LEN123, fileOnWasmHeap + 4);
-                var st123 = xhr.status;
-                var STAT123 = new Uint8Array(4);
-                STAT123[0] = st123 % 256;
-                st123 -= STAT123[0];
-                st123 /= 256;
-                STAT123[1] = st123 % 256;
-                st123 -= STAT123[1];
-                st123 /= 256;
-                STAT123[2] = st123 % 256;
-                st123 -= STAT123[2];
-                st123 /= 256;
-                STAT123[3] = st123 % 256;
-                H8.set(STAT123, fileOnWasmHeap + 0);
-                return fileOnWasmHeap
-            },
-            2647024: ($0, $1, $2, $3, $4, $5) => {
-                var url = UTF8ToString($0);
-                var H8 = new Uint8Array(wasmMemory.buffer);
-                var H32 = new Int32Array(wasmMemory.buffer);
-                if (typeof XMLHttpRequest === "undefined") return 0;
-                const xhr = new XMLHttpRequest;
-                if (false) url = "https://" + url.substr(7);
-                xhr.open(UTF8ToString($3), url, false);
-                xhr.responseType = "arraybuffer";
-                var i = 0;
-                var len = $1;
-                while (i < len * 2) {
-                    var ptr1 = H32[$2 / 4 + i];
-                    var ptr2 = H32[$2 / 4 + i + 1];
-                    try {
-                        var z = encodeURI(UTF8ToString(ptr1));
-                        if (z === "Host") z = "X-Host-Override";
-                        if (z === "User-Agent");
-                        else if (z.toLowerCase() === "authorization") xhr.setRequestHeader(z, UTF8ToString(ptr2));
-                        else xhr.setRequestHeader(z, encodeURI(UTF8ToString(ptr2)))
-                    } catch (error) {
-                        console.warn("Error while performing XMLHttpRequest.setRequestHeader()", error)
-                    }
-                    i += 2
-                }
-                try {
-                    var post_payload = new Uint8Array($5);
-                    for (var iii = 0; iii < $5; iii++) post_payload[iii] = H8[iii + $4];
-                    xhr.send(post_payload)
-                } catch {
-                    return 0
-                }
-                if (xhr.status === 0) return 0;
-                var uInt8Array = xhr.response;
-                if (!uInt8Array) uInt8Array = new ArrayBuffer(0);
-                len = uInt8Array.byteLength;
-                var fileOnWasmHeap = _malloc(len + 8);
-                H8 = new Uint8Array(wasmMemory.buffer);
-                var properArray = new Uint8Array(uInt8Array);
-                for (iii = 0; iii < len; iii++) H8[iii + fileOnWasmHeap + 8] = properArray[iii];
-                var LEN123 = new Uint8Array(4);
-                LEN123[0] = len % 256;
-                len -= LEN123[0];
-                len /= 256;
-                LEN123[1] = len % 256;
-                len -= LEN123[1];
-                len /= 256;
-                LEN123[2] = len % 256;
-                len -= LEN123[2];
-                len /= 256;
-                LEN123[3] = len % 256;
-                len -= LEN123[3];
-                len /= 256;
-                H8.set(LEN123, fileOnWasmHeap + 4);
-                var st123 = xhr.status;
-                var STAT123 = new Uint8Array(4);
-                STAT123[0] = st123 % 256;
-                st123 -= STAT123[0];
-                st123 /= 256;
-                STAT123[1] = st123 % 256;
-                st123 -= STAT123[1];
-                st123 /= 256;
-                STAT123[2] = st123 % 256;
-                st123 -= STAT123[2];
-                st123 /= 256;
-                STAT123[3] = st123 % 256;
-                H8.set(STAT123, fileOnWasmHeap + 0);
-                return fileOnWasmHeap
-            }
-        };
         var _main, _malloc, ___trap, __emscripten_stack_restore, __emscripten_stack_alloc, _emscripten_stack_get_current, wasmMemory, wasmTable;
 
         function assignWasmExports(wasmExports) {
-            _main = Module["_main"] = wasmExports["la"];
-            Module["_duckdb_web_fs_glob_add_path"] = wasmExports["na"];
-            Module["_duckdb_web_fs_directory_add_entry"] = wasmExports["oa"];
-            Module["_duckdb_web_clear_response"] = wasmExports["pa"];
-            Module["_duckdb_web_fail_with"] = wasmExports["qa"];
-            Module["_duckdb_web_reset"] = wasmExports["ra"];
-            Module["_duckdb_web_connect"] = wasmExports["sa"];
-            Module["_duckdb_web_disconnect"] = wasmExports["ta"];
-            Module["_duckdb_web_flush_files"] = wasmExports["ua"];
-            Module["_duckdb_web_flush_file"] = wasmExports["va"];
-            Module["_duckdb_web_open"] = wasmExports["wa"];
-            Module["_duckdb_web_get_global_file_info"] = wasmExports["xa"];
-            Module["_duckdb_web_collect_file_stats"] = wasmExports["ya"];
-            Module["_duckdb_web_export_file_stats"] = wasmExports["za"];
-            Module["_duckdb_web_fs_drop_file"] = wasmExports["Aa"];
-            Module["_duckdb_web_fs_drop_files"] = wasmExports["Ba"];
-            Module["_duckdb_web_fs_glob_file_infos"] = wasmExports["Ca"];
-            Module["_duckdb_web_fs_get_file_info_by_id"] = wasmExports["Da"];
-            Module["_duckdb_web_fs_get_file_info_by_name"] = wasmExports["Ea"];
-            Module["_duckdb_web_fs_register_file_url"] = wasmExports["Fa"];
-            Module["_duckdb_web_fs_register_file_buffer"] = wasmExports["Ga"];
-            Module["_duckdb_web_copy_file_to_buffer"] = wasmExports["Ha"];
-            Module["_duckdb_web_copy_file_to_path"] = wasmExports["Ia"];
-            Module["_duckdb_web_queries_in_flight"] = wasmExports["Ja"];
-            Module["_duckdb_web_get_version"] = wasmExports["Ka"];
-            Module["_duckdb_web_get_feature_flags"] = wasmExports["La"];
-            Module["_duckdb_web_tokenize"] = wasmExports["Ma"];
-            Module["_duckdb_web_tokenize_buffer"] = wasmExports["Na"];
-            Module["_duckdb_web_udf_scalar_create"] = wasmExports["Oa"];
-            Module["_duckdb_web_prepared_create"] = wasmExports["Pa"];
-            Module["_duckdb_web_prepared_create_buffer"] = wasmExports["Qa"];
-            Module["_duckdb_web_prepared_close"] = wasmExports["Ra"];
-            Module["_duckdb_web_prepared_run"] = wasmExports["Sa"];
-            Module["_duckdb_web_prepared_send"] = wasmExports["Ta"];
-            Module["_duckdb_web_query_run"] = wasmExports["Ua"];
-            Module["_duckdb_web_query_run_buffer"] = wasmExports["Va"];
-            Module["_duckdb_web_pending_query_start"] = wasmExports["Wa"];
-            Module["_duckdb_web_pending_query_start_buffer"] = wasmExports["Xa"];
-            Module["_duckdb_web_pending_query_poll"] = wasmExports["Ya"];
-            Module["_duckdb_web_pending_query_cancel"] = wasmExports["Za"];
-            Module["_duckdb_web_query_fetch_results"] = wasmExports["_a"];
-            Module["_duckdb_web_get_tablenames"] = wasmExports["$a"];
-            Module["_duckdb_web_get_tablenames_buffer"] = wasmExports["ab"];
-            Module["_duckdb_web_insert_arrow_from_ipc_stream"] = wasmExports["bb"];
-            Module["_duckdb_web_insert_csv_from_path"] = wasmExports["cb"];
-            Module["_duckdb_web_insert_json_from_path"] = wasmExports["db"];
-            _malloc = Module["_malloc"] = wasmExports["eb"];
-            Module["_free"] = wasmExports["fb"];
-            Module["_calloc"] = wasmExports["gb"];
-            ___trap = wasmExports["hb"];
-            __emscripten_stack_restore = wasmExports["ib"];
-            __emscripten_stack_alloc = wasmExports["jb"];
-            _emscripten_stack_get_current = wasmExports["kb"];
-            wasmMemory = Module["wasmMemory"] = wasmExports["ja"];
-            wasmTable = wasmExports["ma"]
+            _main = Module["_main"] = wasmExports["main"];
+            Module["_duckdb_web_fs_glob_add_path"] = wasmExports["duckdb_web_fs_glob_add_path"];
+            Module["_duckdb_web_fs_directory_add_entry"] = wasmExports["duckdb_web_fs_directory_add_entry"];
+            Module["_duckdb_web_clear_response"] = wasmExports["duckdb_web_clear_response"];
+            Module["_duckdb_web_fail_with"] = wasmExports["duckdb_web_fail_with"];
+            Module["_duckdb_web_reset"] = wasmExports["duckdb_web_reset"];
+            Module["_duckdb_web_connect"] = wasmExports["duckdb_web_connect"];
+            Module["_duckdb_web_disconnect"] = wasmExports["duckdb_web_disconnect"];
+            Module["_duckdb_web_flush_files"] = wasmExports["duckdb_web_flush_files"];
+            Module["_duckdb_web_flush_file"] = wasmExports["duckdb_web_flush_file"];
+            Module["_duckdb_web_open"] = wasmExports["duckdb_web_open"];
+            Module["_duckdb_web_get_global_file_info"] = wasmExports["duckdb_web_get_global_file_info"];
+            Module["_duckdb_web_collect_file_stats"] = wasmExports["duckdb_web_collect_file_stats"];
+            Module["_duckdb_web_export_file_stats"] = wasmExports["duckdb_web_export_file_stats"];
+            Module["_duckdb_web_fs_drop_file"] = wasmExports["duckdb_web_fs_drop_file"];
+            Module["_duckdb_web_fs_drop_files"] = wasmExports["duckdb_web_fs_drop_files"];
+            Module["_duckdb_web_fs_glob_file_infos"] = wasmExports["duckdb_web_fs_glob_file_infos"];
+            Module["_duckdb_web_fs_get_file_info_by_id"] = wasmExports["duckdb_web_fs_get_file_info_by_id"];
+            Module["_duckdb_web_fs_get_file_info_by_name"] = wasmExports["duckdb_web_fs_get_file_info_by_name"];
+            Module["_duckdb_web_fs_register_file_url"] = wasmExports["duckdb_web_fs_register_file_url"];
+            Module["_duckdb_web_fs_register_file_buffer"] = wasmExports["duckdb_web_fs_register_file_buffer"];
+            Module["_duckdb_web_copy_file_to_buffer"] = wasmExports["duckdb_web_copy_file_to_buffer"];
+            Module["_duckdb_web_copy_file_to_path"] = wasmExports["duckdb_web_copy_file_to_path"];
+            Module["_duckdb_web_queries_in_flight"] = wasmExports["duckdb_web_queries_in_flight"];
+            Module["_duckdb_web_get_version"] = wasmExports["duckdb_web_get_version"];
+            Module["_duckdb_web_get_feature_flags"] = wasmExports["duckdb_web_get_feature_flags"];
+            Module["_duckdb_web_tokenize"] = wasmExports["duckdb_web_tokenize"];
+            Module["_duckdb_web_tokenize_buffer"] = wasmExports["duckdb_web_tokenize_buffer"];
+            Module["_duckdb_web_udf_scalar_create"] = wasmExports["duckdb_web_udf_scalar_create"];
+            Module["_duckdb_web_prepared_create"] = wasmExports["duckdb_web_prepared_create"];
+            Module["_duckdb_web_prepared_create_buffer"] = wasmExports["duckdb_web_prepared_create_buffer"];
+            Module["_duckdb_web_prepared_close"] = wasmExports["duckdb_web_prepared_close"];
+            Module["_duckdb_web_prepared_run"] = wasmExports["duckdb_web_prepared_run"];
+            Module["_duckdb_web_prepared_send"] = wasmExports["duckdb_web_prepared_send"];
+            Module["_duckdb_web_query_run"] = wasmExports["duckdb_web_query_run"];
+            Module["_duckdb_web_query_run_async"] = wasmExports["duckdb_web_query_run_async"];
+            Module["_duckdb_web_query_run_buffer"] = wasmExports["duckdb_web_query_run_buffer"];
+            Module["_duckdb_web_pending_query_start"] = wasmExports["duckdb_web_pending_query_start"];
+            Module["_duckdb_web_pending_query_start_buffer"] = wasmExports["duckdb_web_pending_query_start_buffer"];
+            Module["_duckdb_web_pending_query_poll"] = wasmExports["duckdb_web_pending_query_poll"];
+            Module["_duckdb_web_pending_query_cancel"] = wasmExports["duckdb_web_pending_query_cancel"];
+            Module["_duckdb_web_query_fetch_results"] = wasmExports["duckdb_web_query_fetch_results"];
+            Module["_duckdb_web_get_tablenames"] = wasmExports["duckdb_web_get_tablenames"];
+            Module["_duckdb_web_get_tablenames_buffer"] = wasmExports["duckdb_web_get_tablenames_buffer"];
+            Module["_duckdb_web_quack_server_create"] = wasmExports["duckdb_web_quack_server_create"];
+            Module["_duckdb_web_quack_handle"] = wasmExports["duckdb_web_quack_handle"];
+            Module["_duckdb_web_quack_free"] = wasmExports["duckdb_web_quack_free"];
+            Module["_duckdb_web_quack_server_destroy"] = wasmExports["duckdb_web_quack_server_destroy"];
+            Module["_duckdb_web_insert_arrow_from_ipc_stream"] = wasmExports["duckdb_web_insert_arrow_from_ipc_stream"];
+            Module["_duckdb_web_insert_csv_from_path"] = wasmExports["duckdb_web_insert_csv_from_path"];
+            Module["_duckdb_web_insert_json_from_path"] = wasmExports["duckdb_web_insert_json_from_path"];
+            _malloc = Module["_malloc"] = wasmExports["malloc"];
+            Module["_free"] = wasmExports["free"];
+            Module["_calloc"] = wasmExports["calloc"];
+            ___trap = wasmExports["__trap"];
+            __emscripten_stack_restore = wasmExports["_emscripten_stack_restore"];
+            __emscripten_stack_alloc = wasmExports["_emscripten_stack_alloc"];
+            _emscripten_stack_get_current = wasmExports["emscripten_stack_get_current"];
+            wasmMemory = Module["wasmMemory"] = wasmExports["memory"];
+            wasmTable = wasmExports["__indirect_function_table"]
         }
         var wasmImports = {
-            C: function(fp, sig) {
+            __asyncjs__duckdb_web_http_fetch: function(methodAt, urlAt, headerCount, headersAt, bodyAt, bodyLength, maySuspend) {
+                if (!maySuspend) return 0;
+                return (async () => {
+                    const method = UTF8ToString(methodAt);
+                    const url = UTF8ToString(urlAt);
+                    const headers = {};
+                    const headerWords = new Int32Array(wasmMemory.buffer);
+                    const base = headersAt >> 2;
+                    for (let i = 0; i < headerCount; i++) {
+                        const name = UTF8ToString(headerWords[base + i * 2]);
+                        const value = UTF8ToString(headerWords[base + i * 2 + 1]);
+                        if (name === "Host") headers["X-Host-Override"] = value;
+                        else if (name === "User-Agent") continue;
+                        else headers[name] = value
+                    }
+                    const init = {
+                        method,
+                        headers
+                    };
+                    if (bodyLength > 0) init.body = new Uint8Array(wasmMemory.buffer).slice(bodyAt, bodyAt + bodyLength);
+                    let response;
+                    try {
+                        response = await fetch(url, init)
+                    } catch (e) {
+                        return 0
+                    }
+                    const body = new Uint8Array(await response.arrayBuffer());
+                    let headerText = "";
+                    response.headers.forEach((value, name) => {
+                        headerText += name + ": " + value + "\r\n"
+                    });
+                    const headerBytes = (new TextEncoder).encode(headerText);
+                    const headerBlock = _malloc(headerBytes.byteLength + 8);
+                    const bodyBlock = _malloc(body.byteLength + 8);
+                    const heap = new Uint8Array(wasmMemory.buffer);
+                    const write32 = (at, value) => {
+                        heap[at >>> 0] = value & 255;
+                        heap[at + 1 >>> 0] = value >> 8 & 255;
+                        heap[at + 2 >>> 0] = value >> 16 & 255;
+                        heap[at + 3 >>> 0] = value >> 24 & 255
+                    };
+                    heap.set(headerBytes, headerBlock + 8 >>> 0);
+                    write32(headerBlock, response.status);
+                    write32(headerBlock + 4, headerBytes.byteLength);
+                    heap.set(body, bodyBlock + 8 >>> 0);
+                    write32(bodyBlock, headerBlock);
+                    write32(bodyBlock + 4, body.byteLength);
+                    return bodyBlock
+                })()
+            },
+            __call_sighandler: function(fp, sig) {
                 fp >>>= 0;
                 return getWasmTableEntry(fp)(sig)
             },
-            b: function(fd, cmd, varargs) {
+            __syscall_fcntl64: function(fd, cmd, varargs) {
                 varargs >>>= 0;
                 SYSCALLS.varargs = varargs;
                 return 0
             },
-            N: fd => {
+            __syscall_fdatasync: fd => {
                 SYSCALLS.getStreamFromFD(fd);
                 return 0
             },
-            X: function(fd, buf) {
+            __syscall_fstat64: function(fd, buf) {
                 buf >>>= 0
             },
-            Q: function(fd, length) {
+            __syscall_ftruncate64: function(fd, length) {
                 length = bigintToI53Checked(length)
             },
-            Y: function(buf, size) {
+            __syscall_getcwd: function(buf, size) {
                 buf >>>= 0;
                 size >>>= 0
             },
-            O: function(fd, dirp, count) {
+            __syscall_getdents64: function(fd, dirp, count) {
                 dirp >>>= 0;
                 count >>>= 0
             },
-            m: function(fd, op, varargs) {
+            __syscall_ioctl: function(fd, op, varargs) {
                 varargs >>>= 0;
                 SYSCALLS.varargs = varargs;
                 return 0
             },
-            U: function(path, buf) {
+            __syscall_lstat64: function(path, buf) {
                 path >>>= 0;
                 buf >>>= 0
             },
-            P: function(dirfd, path) {
+            __syscall_mkdirat: function(dirfd, path) {
                 path >>>= 0
             },
-            V: function(dirfd, path, buf) {
+            __syscall_newfstatat: function(dirfd, path, buf) {
                 path >>>= 0;
                 buf >>>= 0
             },
-            da: function(dirfd, path, flags, varargs) {
+            __syscall_openat: function(dirfd, path, flags, varargs) {
                 path >>>= 0;
                 varargs >>>= 0;
                 SYSCALLS.varargs = varargs
             },
-            L: function(dirfd, path, buf, bufsize) {
+            __syscall_readlinkat: function(dirfd, path, buf, bufsize) {
                 path >>>= 0;
                 buf >>>= 0;
                 bufsize >>>= 0
             },
-            M: function(olddirfd, oldpath, newdirfd, newpath) {
+            __syscall_renameat: function(olddirfd, oldpath, newdirfd, newpath) {
                 oldpath >>>= 0;
                 newpath >>>= 0
             },
-            j: function(path) {
+            __syscall_rmdir: function(path) {
                 path >>>= 0
             },
-            W: function(path, buf) {
+            __syscall_stat64: function(path, buf) {
                 path >>>= 0;
                 buf >>>= 0
             },
-            Z: function(path, size, buf) {
+            __syscall_statfs64: function(path, size, buf) {
                 path >>>= 0;
                 size >>>= 0;
                 buf >>>= 0
             },
-            k: function(dirfd, path) {
+            __syscall_unlinkat: function(dirfd, path) {
                 path >>>= 0
             },
-            ha: () => abort(""),
-            S: () => {
+            _abort_js: () => abort(""),
+            _emscripten_runtime_keepalive_clear: () => {
                 noExitRuntime = false;
                 runtimeKeepaliveCounter = 0
             },
-            t: __emval_create_invoker,
-            u: __emval_decref,
-            v: __emval_get_global,
-            s: __emval_invoke,
-            r: __emval_run_destructors,
-            _: function(len, prot, flags, fd, offset, allocated, addr) {
+            _emval_create_invoker: __emval_create_invoker,
+            _emval_decref: __emval_decref,
+            _emval_get_global: __emval_get_global,
+            _emval_invoke: __emval_invoke,
+            _emval_run_destructors: __emval_run_destructors,
+            _mmap_js: function(len, prot, flags, fd, offset, allocated, addr) {
                 len >>>= 0;
                 offset = bigintToI53Checked(offset);
                 allocated >>>= 0;
                 addr >>>= 0;
                 return -52
             },
-            $: function(addr, len, prot, flags, fd, offset) {
+            _msync_js: function(addr, len, prot, flags, fd, offset) {
                 addr >>>= 0;
                 len >>>= 0;
                 offset = bigintToI53Checked(offset);
@@ -1043,12 +684,12 @@ var DuckDB = (() => {
                 SYSCALLS.doMsync(addr, SYSCALLS.getStreamFromFD(fd), len, flags, offset);
                 return 0
             },
-            aa: function(addr, len, prot, flags, fd, offset) {
+            _munmap_js: function(addr, len, prot, flags, fd, offset) {
                 addr >>>= 0;
                 len >>>= 0;
                 offset = bigintToI53Checked(offset)
             },
-            ga: function(timezone, daylight, std_name, dst_name) {
+            _tzset_js: function(timezone, daylight, std_name, dst_name) {
                 timezone >>>= 0;
                 daylight >>>= 0;
                 std_name >>>= 0;
@@ -1078,7 +719,7 @@ var DuckDB = (() => {
                     stringToUTF8(summerName, std_name, 17)
                 }
             },
-            o: function(clk_id, ignored_precision, ptime) {
+            clock_time_get: function(clk_id, ignored_precision, ptime) {
                 ignored_precision = bigintToI53Checked(ignored_precision);
                 ptime >>>= 0;
                 if (!checkWasiClock(clk_id)) return 28;
@@ -1090,7 +731,7 @@ var DuckDB = (() => {
                 HEAP64[ptime >>> 3 >>> 0] = BigInt(nsec);
                 return 0
             },
-            E: function(path, pathLen) {
+            duckdb_web_fs_directory_create: function(path, pathLen) {
                 path >>>= 0;
                 try {
                     path >>>= 0;
@@ -1100,7 +741,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            F: function(path, pathLen) {
+            duckdb_web_fs_directory_exists: function(path, pathLen) {
                 path >>>= 0;
                 try {
                     path >>>= 0;
@@ -1110,7 +751,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            B: function(path, pathLen) {
+            duckdb_web_fs_directory_list_files: function(path, pathLen) {
                 path >>>= 0;
                 try {
                     path >>>= 0;
@@ -1120,7 +761,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            D: function(path, pathLen) {
+            duckdb_web_fs_directory_remove: function(path, pathLen) {
                 path >>>= 0;
                 try {
                     path >>>= 0;
@@ -1130,7 +771,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            f: function(fileId) {
+            duckdb_web_fs_file_close: function(fileId) {
                 try {
                     return globalThis.DUCKDB_RUNTIME.closeFile(Module, fileId)
                 } catch (e) {
@@ -1138,7 +779,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            h: function(fileName, fileNameLen) {
+            duckdb_web_fs_file_drop_file: function(fileName, fileNameLen) {
                 fileName >>>= 0;
                 try {
                     fileName >>>= 0;
@@ -1148,7 +789,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            z: function(path, pathLen) {
+            duckdb_web_fs_file_exists: function(path, pathLen) {
                 path >>>= 0;
                 try {
                     path >>>= 0;
@@ -1158,7 +799,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            A: function(from, fromLen, to, toLen) {
+            duckdb_web_fs_file_move: function(from, fromLen, to, toLen) {
                 from >>>= 0;
                 to >>>= 0;
                 try {
@@ -1170,7 +811,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            I: function(fileId, flags) {
+            duckdb_web_fs_file_open: function(fileId, flags) {
                 try {
                     return globalThis.DUCKDB_RUNTIME.openFile(Module, fileId, flags)
                 } catch (e) {
@@ -1178,7 +819,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            H: function(fileId, buf, size, location) {
+            duckdb_web_fs_file_read: function(fileId, buf, size, location) {
                 buf >>>= 0;
                 try {
                     buf >>>= 0;
@@ -1188,7 +829,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            y: function(path, pathLen) {
+            duckdb_web_fs_file_remove: function(path, pathLen) {
                 path >>>= 0;
                 try {
                     path >>>= 0;
@@ -1198,7 +839,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            G: function(fileId, newSize) {
+            duckdb_web_fs_file_truncate: function(fileId, newSize) {
                 try {
                     return globalThis.DUCKDB_RUNTIME.truncateFile(Module, fileId, newSize)
                 } catch (e) {
@@ -1206,7 +847,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            g: function(fileId, buf, size, location) {
+            duckdb_web_fs_file_write: function(fileId, buf, size, location) {
                 buf >>>= 0;
                 try {
                     buf >>>= 0;
@@ -1216,7 +857,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            i: function(Module) {
+            duckdb_web_fs_get_default_data_protocol: function(Module) {
                 try {
                     return globalThis.DUCKDB_RUNTIME.getDefaultDataProtocol(Module)
                 } catch (e) {
@@ -1224,7 +865,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            x: function(path, pathLen) {
+            duckdb_web_fs_glob: function(path, pathLen) {
                 path >>>= 0;
                 try {
                     path >>>= 0;
@@ -1234,7 +875,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            w: function(feature) {
+            duckdb_web_test_platform_feature: function(feature) {
                 try {
                     return globalThis.DUCKDB_RUNTIME.testPlatformFeature(Module, feature)
                 } catch (e) {
@@ -1242,7 +883,7 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            q: function(response, funcId, descPtr, descSize, ptrsPtr, ptrsSize) {
+            duckdb_web_udf_scalar_call: function(response, funcId, descPtr, descSize, ptrsPtr, ptrsSize) {
                 response >>>= 0;
                 descPtr >>>= 0;
                 ptrsPtr >>>= 0;
@@ -1256,17 +897,11 @@ var DuckDB = (() => {
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
             },
-            c: function(code, sigPtr, argbuf) {
-                code >>>= 0;
-                sigPtr >>>= 0;
-                argbuf >>>= 0;
-                return runEmAsmFunction(code, sigPtr, argbuf)
-            },
-            p: function() {
+            emscripten_get_heap_max: function() {
                 return getHeapMax()
             },
-            a: _emscripten_get_now,
-            ia: function(requestedSize) {
+            emscripten_get_now: _emscripten_get_now,
+            emscripten_resize_heap: function(requestedSize) {
                 requestedSize >>>= 0;
                 var oldSize = HEAPU8.length;
                 var maxHeapSize = getHeapMax();
@@ -1280,7 +915,7 @@ var DuckDB = (() => {
                 }
                 return false
             },
-            ea: function(__environ, environ_buf) {
+            environ_get: function(__environ, environ_buf) {
                 __environ >>>= 0;
                 environ_buf >>>= 0;
                 var bufSize = 0;
@@ -1293,7 +928,7 @@ var DuckDB = (() => {
                 }
                 return 0
             },
-            fa: function(penviron_count, penviron_buf_size) {
+            environ_sizes_get: function(penviron_count, penviron_buf_size) {
                 penviron_count >>>= 0;
                 penviron_buf_size >>>= 0;
                 var strings = getEnvStrings();
@@ -1303,9 +938,9 @@ var DuckDB = (() => {
                 HEAPU32[penviron_buf_size >>> 2 >>> 0] = bufSize;
                 return 0
             },
-            ba: _exit,
-            d: () => 52,
-            n: function(fd, pbuf) {
+            exit: _exit,
+            fd_close: () => 52,
+            fd_fdstat_get: function(fd, pbuf) {
                 pbuf >>>= 0;
                 var rightsBase = 0;
                 if (fd == 0) rightsBase = 2;
@@ -1317,32 +952,32 @@ var DuckDB = (() => {
                 HEAP64[pbuf + 16 >>> 3 >>> 0] = BigInt(0);
                 return 0
             },
-            T: function(fd, iov, iovcnt, offset, pnum) {
+            fd_pread: function(fd, iov, iovcnt, offset, pnum) {
                 iov >>>= 0;
                 iovcnt >>>= 0;
                 offset = bigintToI53Checked(offset);
                 pnum >>>= 0;
                 return 52
             },
-            R: function(fd, iov, iovcnt, offset, pnum) {
+            fd_pwrite: function(fd, iov, iovcnt, offset, pnum) {
                 iov >>>= 0;
                 iovcnt >>>= 0;
                 offset = bigintToI53Checked(offset);
                 pnum >>>= 0;
                 return 52
             },
-            l: function(fd, iov, iovcnt, pnum) {
+            fd_read: function(fd, iov, iovcnt, pnum) {
                 iov >>>= 0;
                 iovcnt >>>= 0;
                 pnum >>>= 0;
                 return 52
             },
-            ca: function(fd, offset, whence, newOffset) {
+            fd_seek: function(fd, offset, whence, newOffset) {
                 offset = bigintToI53Checked(offset);
                 newOffset >>>= 0;
                 return 70
             },
-            e: function(fd, iov, iovcnt, pnum) {
+            fd_write: function(fd, iov, iovcnt, pnum) {
                 iov >>>= 0;
                 iovcnt >>>= 0;
                 pnum >>>= 0;
@@ -1357,8 +992,8 @@ var DuckDB = (() => {
                 HEAPU32[pnum >>> 2 >>> 0] = num;
                 return 0
             },
-            J: _proc_exit,
-            K: function(buffer, size) {
+            proc_exit: _proc_exit,
+            random_get: function(buffer, size) {
                 buffer >>>= 0;
                 size >>>= 0;
                 return randomFill(HEAPU8.subarray(buffer >>> 0, buffer + size >>> 0))
@@ -1368,17 +1003,17 @@ var DuckDB = (() => {
         function applySignatureConversions(wasmExports) {
             wasmExports = Object.assign({}, wasmExports);
             var makeWrapper_pp = f => a0 => f(a0) >>> 0;
-            wasmExports["eb"] = makeWrapper_pp(wasmExports["eb"]);
-            wasmExports["gb"] = (f => (a0, a1) => f(a0, a1) >>> 0)(wasmExports["gb"]);
-            wasmExports["jb"] = makeWrapper_pp(wasmExports["jb"]);
-            wasmExports["kb"] = (f => () => f() >>> 0)(wasmExports["kb"]);
+            wasmExports["malloc"] = makeWrapper_pp(wasmExports["malloc"]);
+            wasmExports["calloc"] = (f => (a0, a1) => f(a0, a1) >>> 0)(wasmExports["calloc"]);
+            wasmExports["_emscripten_stack_alloc"] = makeWrapper_pp(wasmExports["_emscripten_stack_alloc"]);
+            wasmExports["emscripten_stack_get_current"] = (f => () => f() >>> 0)(wasmExports["emscripten_stack_get_current"]);
             return wasmExports
         }
-
-        function callMain() {
+        async function callMain() {
             var entryFunction = _main;
             try {
                 var ret = entryFunction(0, 0);
+                ret = await ret;
                 exitJS(ret);
                 return ret
             } catch (e) {
@@ -1389,6 +1024,7 @@ var DuckDB = (() => {
         wasmExports = await async function() {
             function receiveInstance(instance) {
                 wasmExports = instance.exports;
+                wasmExports = Asyncify.instrumentWasmExports(wasmExports);
                 wasmExports = applySignatureConversions(wasmExports);
                 assignWasmExports(wasmExports);
                 updateMemoryViews();
@@ -1418,7 +1054,7 @@ var DuckDB = (() => {
             initRuntime();
             Module["onRuntimeInitialized"]?.();
             var noInitialRun = Module["noInitialRun"] || false;
-            if (!noInitialRun) callMain();
+            if (!noInitialRun) await callMain();
             postRun()
         }();;
         return Module
