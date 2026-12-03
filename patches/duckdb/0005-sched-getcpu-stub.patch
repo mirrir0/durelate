@@ -1,0 +1,15 @@
+diff --git a/lib/js-stubs.js b/lib/js-stubs.js
+index e34bd13..e83816f 100644
+--- a/lib/js-stubs.js
++++ b/lib/js-stubs.js
+@@ -1,4 +1,10 @@
+ addToLibrary({
++    // DuckDB asks the platform which CPU it is on when it sizes its thread pool.
++    // There is no scheduler here and no threads either (DUCKDB_NO_THREADS=1), so
++    // zero is the honest answer: "this is one CPU". Without it the link leaves
++    // the symbol undefined and emscripten's stub aborts the module the first
++    // time anything calls it.
++    sched_getcpu: () => 0,
+     duckdb_web_test_platform_feature__sig: 'ii',
+     duckdb_web_test_platform_feature: function (feature) {
+         return globalThis.DUCKDB_RUNTIME.testPlatformFeature(Module, feature);

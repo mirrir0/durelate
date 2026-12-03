@@ -1,3 +1,44 @@
+diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
+index 636486e..d0c1a57 100644
+--- a/lib/CMakeLists.txt
++++ b/lib/CMakeLists.txt
+@@ -296,7 +296,7 @@ if(EMSCRIPTEN)
+       -s MAXIMUM_MEMORY=4GB \
+       -s MODULARIZE=1 \
+       -s EXPORT_NAME='DuckDB' \
+-      -s EXPORTED_RUNTIME_METHODS='[\"ccall\", \"stackSave\", \"stackAlloc\", \"stackRestore\", \"createDyncallWrapper\", \"getTempRet0\", \"setTempRet0\"]' \
++      -s EXPORTED_RUNTIME_METHODS='[\"ccall\", \"stackSave\", \"stackAlloc\", \"stackRestore\", \"getTempRet0\", \"setTempRet0\", \"HEAPU8\"]' \
+       --js-library=${CMAKE_SOURCE_DIR}/js-stubs.js")
+ 
+ endif()
+diff --git a/lib/include/duckdb/web/environment.h b/lib/include/duckdb/web/environment.h
+index 92093b4..7b7a899 100644
+--- a/lib/include/duckdb/web/environment.h
++++ b/lib/include/duckdb/web/environment.h
+@@ -6,7 +6,7 @@ namespace web {
+ 
+ enum class Environment { WEB, NATIVE };
+ 
+-#if EMSCRIPTEN
++#if __EMSCRIPTEN__
+ constexpr auto ENVIRONMENT = Environment::WEB;
+ #else
+ constexpr auto ENVIRONMENT = Environment::NATIVE;
+diff --git a/lib/js-stubs.js b/lib/js-stubs.js
+index e34bd13..e83816f 100644
+--- a/lib/js-stubs.js
++++ b/lib/js-stubs.js
+@@ -1,4 +1,10 @@
+ addToLibrary({
++    // DuckDB asks the platform which CPU it is on when it sizes its thread pool.
++    // There is no scheduler here and no threads either (DUCKDB_NO_THREADS=1), so
++    // zero is the honest answer: "this is one CPU". Without it the link leaves
++    // the symbol undefined and emscripten's stub aborts the module the first
++    // time anything calls it.
++    sched_getcpu: () => 0,
+     duckdb_web_test_platform_feature__sig: 'ii',
+     duckdb_web_test_platform_feature: function (feature) {
+         return globalThis.DUCKDB_RUNTIME.testPlatformFeature(Module, feature);
 diff --git a/lib/src/config.cc b/lib/src/config.cc
 index 155bca8..fd9da61 100644
 --- a/lib/src/config.cc

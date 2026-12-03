@@ -79,11 +79,24 @@ shasum -a 256 "$BUNDLE/duckdb-mvp.wasm" "$BUNDLE/duckdb-mvp.js"
 
 if [[ "$SYNC" == yes ]]; then
   DEST="$ROOT/src/duckdb-wasm"
-  rm -rf "$DEST"
   mkdir -p "$DEST"
   cp "$BUNDLE/duckdb-mvp.wasm" "$DEST/duckdb-mvp.wasm"
-  cp "$BUNDLE/duckdb-mvp.js" "$DEST/duckdb-mvp.js"
+  # Upstream's glue assigns a global and then sets `module.exports`, which throws
+  # under a bundler: the module namespace is not writable. Import it instead.
+  python3 - "$BUNDLE/duckdb-mvp.js" "$DEST/duckdb-mvp.js" <<'EOF_PATCH'
+import sys
+src = open(sys.argv[1]).read()
+tail = '''if (typeof exports === "object" && typeof module === "object") {
+    module.exports = DuckDB;
+    module.exports.default = DuckDB
+} else if (typeof define === "function" && define["amd"]) define([], () => DuckDB);
+'''
+if tail in src:
+    src = src.replace(tail, "export default DuckDB;\n")
+open(sys.argv[2], "w").write(src)
+EOF_PATCH
   echo "== synced to src/duckdb-wasm =="
+  echo "seed.data is not built here: see src/duckdb-wasm/README.md"
 fi
 
 cat <<EOF

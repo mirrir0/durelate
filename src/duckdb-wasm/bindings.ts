@@ -1,0 +1,475 @@
+/**
+ * DuckDB, driven in-thread.
+ *
+ * The npm package cannot be used here for a reason that has nothing to do with
+ * wasm: every build of it runs the database **behind a Web Worker**, so the
+ * entry point spawns a worker, posts it a message and awaits the reply. Under
+ * workerd the reply never arrives, and the await hangs — a hang, not an error,
+ * which is why this looked like an instantiation problem for a long time. The
+ * `blocking` builds skip the worker but fetch the module relative to
+ * `import.meta.url` and branch on `process.platform`.
+ *
+ * This file is the alternative: instantiate the module we ship as a binding,
+ * call DuckDB's own C API for wasm (`duckdb_web_*`), and keep everything on the
+ * calling thread. See `README.md` for how the module is built.
+ *
+ * ## The C API's shape
+ *
+ * Most functions take a pointer to a three-double "response" struct and write
+ * `[status, dataPtr, dataSize]` into it. Status 0 is success, 1..255 is an error
+ * whose `dataPtr` holds the message, and 256 means "retry". `connect` is the
+ * exception: it returns the connection handle directly.
+ *
+ * ## The filesystem
+ *
+ * DuckDB's wasm build cannot create files. Its `WebFileSystem` hands a file it
+ * has never seen to the host runtime, and if that runtime cannot produce a
+ * buffer, opening the database fails with `Function not implemented` — there is
+ * no emscripten filesystem behind it (`FILESYSTEM=0`). So we produce one: on
+ * first open, we hand DuckDB the image we hold for that path (or an empty
+ * buffer for a new database) and the C++ side takes ownership, switching the
+ * file to an in-memory buffer where all reads and writes happen in wasm. From
+ * then on the only interaction is `copyFileToBuffer` to get the image back out.
+ */
+
+import createDuckDB from "./duckdb-mvp.js";
+import wasmModule from "./duckdb-mvp.wasm";
+import seedDatabase from "./seed.data";
+import type { DuckDBWasmModule } from "./duckdb-mvp.js";
+
+/** `WASMResponse` from `lib/include/duckdb/web/utils/wasm_response.h`. */
+const RESPONSE_BYTES = 3 * 8;
+
+/** `OpenedFile` from `lib/src/io/web_filesystem.cc`. */
+const OPENED_FILE_BYTES = 3 * 8;
+
+const STATUS_SUCCESS = 0;
+const STATUS_RETRY = 256;
+
+/** `FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS`. */
+const FILE_FLAG_NULL_IF_NOT_EXISTS = 1 << 7;
+
+/** `DuckDBAccessMode` from `lib/include/duckdb/web/config.h`. */
+const ACCESS_MODE_READ_WRITE = 3;
+
+/** `WebFileSystem::DataProtocol`. */
+const PROTOCOL_BUFFER = 0;
+const PROTOCOL_NODE_FS = 1;
+
+/** Thrown for anything the engine reports through its status code. */
+export class DuckDBError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DuckDBError";
+  }
+}
+
+export interface DuckDBConfig {
+  path?: string;
+  accessMode?: number;
+  query?: {
+    castBigIntToDouble?: boolean;
+    castTimestampToDate?: boolean;
+    castDurationToTime64?: boolean;
+    castDecimalToDouble?: boolean;
+  };
+}
+
+interface Response {
+  status: number;
+  data: number;
+  size: number;
+}
+
+interface FileInfo {
+  cacheEpoch?: number;
+  fileId?: number;
+  fileName?: string;
+  dataProtocol?: number;
+  dataUrl?: string | null;
+}
+
+// -----------------------------------------------------------------------------
+// The C API's calling convention
+
+function callSRet(
+  mod: DuckDBWasmModule,
+  name: string,
+  argTypes: string[],
+  args: unknown[],
+): Response {
+  const stack = mod.stackSave();
+  try {
+    const response = mod.stackAlloc(RESPONSE_BYTES);
+    mod.ccall(name, null, ["number", ...argTypes], [response, ...args]);
+    // Read through the byte heap: emscripten keeps its typed views module-local,
+    // so `HEAPF64` is not reachable from the module object. The view is built
+    // after the call, because a growing heap replaces the underlying buffer.
+    const view = new DataView(mod.HEAPU8.buffer, response, RESPONSE_BYTES);
+    return {
+      status: view.getFloat64(0, true),
+      data: view.getFloat64(8, true),
+      size: view.getFloat64(16, true),
+    };
+  } finally {
+    mod.stackRestore(stack);
+  }
+}
+
+/** Read a string out of the response buffer and release it. */
+function readString(mod: DuckDBWasmModule, response: Response): string {
+  const bytes = copyOut(mod, response);
+  dropResponse(mod);
+  return new TextDecoder().decode(bytes);
+}
+
+/** Copy bytes out of the response buffer and release it. */
+function copyOut(mod: DuckDBWasmModule, response: Response): Uint8Array {
+  const bytes =
+    response.data && response.size
+      ? new Uint8Array(mod.HEAPU8.subarray(response.data, response.data + response.size))
+      : new Uint8Array(0);
+  dropResponse(mod);
+  return bytes;
+}
+
+function dropResponse(mod: DuckDBWasmModule): void {
+  mod.ccall("duckdb_web_clear_response", null, [], []);
+}
+
+/** Throw a wasm exception carrying a message, so DuckDB reports it as a status. */
+function failWith(mod: DuckDBWasmModule, message: string): void {
+  mod.ccall("duckdb_web_fail_with", null, ["string"], [message]);
+}
+
+// -----------------------------------------------------------------------------
+// Files
+
+/**
+ * The images this host can serve to DuckDB, keyed by path.
+ *
+ * DuckDB takes ownership of a buffer once we hand it over, so this map is the
+ * *last known* image rather than live state: after a write, the C++ side holds
+ * the truth and {@link DuckDB.snapshot} reads it back out.
+ */
+/**
+ * A copy of the blank database every new graph starts from.
+ *
+ * The copy matters: writes go into this array, and handing out the shared seed
+ * would leak one graph's schema into the next.
+ */
+function cloneSeed(): Uint8Array {
+  return new Uint8Array(seedDatabase as unknown as ArrayBuffer).slice();
+}
+
+class Files {
+  /** The bytes this host holds for each path. DuckDB reads and writes through here. */
+  readonly images = new Map<string, Uint8Array>();
+  /** The database file this host opened; everything else is scratch. */
+  primary: string | null = null;
+  readonly #info = new Map<number, FileInfo>();
+  readonly #paths = new Map<number, string>();
+
+  /** Which path a file id refers to, asked once per id. */
+  path(mod: DuckDBWasmModule, fileId: number): string | null {
+    const known = this.#paths.get(fileId);
+    if (known) return known;
+    const cached = this.#info.get(fileId);
+    const response = callSRet(mod, "duckdb_web_fs_get_file_info_by_id", ["number", "number"], [
+      fileId,
+      cached?.cacheEpoch ?? 0,
+    ]);
+    if (response.status !== STATUS_SUCCESS) {
+      failWith(mod, readString(mod, response));
+      return null;
+    }
+    // A null payload means the cache epoch still matches what we hold.
+    if (!response.size) {
+      dropResponse(mod);
+      const path = cached?.dataUrl ?? cached?.fileName ?? null;
+      if (path) this.#paths.set(fileId, path);
+      return path;
+    }
+    const info = JSON.parse(new TextDecoder().decode(copyOut(mod, response))) as FileInfo | null;
+    if (!info) return null;
+    this.#info.set(fileId, info);
+    const path = info.dataUrl ?? info.fileName ?? null;
+    if (path) this.#paths.set(fileId, path);
+    return path;
+  }
+
+  /**
+   * Report a file as open, without handing over a buffer.
+   *
+   * Returning a buffer would make the C++ side take ownership and keep the file
+   * in wasm memory, which works but hides the bytes we need for snapshots.
+   * Reporting `file_buffer = 0` keeps the file on the host side of the bridge,
+   * where {@link read} and {@link write} serve it — so this map stays the
+   * single source of truth.
+   */
+  open(mod: DuckDBWasmModule, fileId: number, flags: number): number {
+    const path = this.path(mod, fileId);
+    if (!path) {
+      failWith(mod, `duckdb: unknown file id ${fileId}`);
+      return 0;
+    }
+    // The existence probe must answer "no such file": the page buffer caches
+    // the first handle it is given for a path, so answering this one would pin
+    // a read-only handle for the file DuckDB is about to write.
+    if (flags & FILE_FLAG_NULL_IF_NOT_EXISTS) return 0;
+
+    let image = this.images.get(path);
+    if (!image) {
+      // A database DuckDB has never seen starts from the blank image: a
+      // zero-byte file is "exists but is not a valid database" to DuckDB, and
+      // nothing in this build lets it initialise one itself. Scratch files —
+      // the write-ahead log — start empty.
+      image = path === this.primary ? cloneSeed() : new Uint8Array(0);
+      this.images.set(path, image);
+    }
+    const opened = mod._malloc(OPENED_FILE_BYTES);
+    if (!opened) {
+      failWith(mod, "duckdb: out of memory opening a database file");
+      return 0;
+    }
+    // `OpenedFile { double file_size; double file_buffer; double file_last_modification; }`
+    const view = new DataView(mod.HEAPU8.buffer, opened, OPENED_FILE_BYTES);
+    view.setFloat64(0, image.byteLength, true);
+    view.setFloat64(8, 0, true);
+    view.setFloat64(16, 0, true);
+    return opened;
+  }
+
+  read(mod: DuckDBWasmModule, fileId: number, ptr: number, bytes: number, location: number): number {
+    const path = this.path(mod, fileId);
+    const image = path ? this.images.get(path) : undefined;
+    if (!image || location >= image.byteLength) return 0;
+    const count = Math.min(bytes, image.byteLength - location);
+    mod.HEAPU8.set(image.subarray(location, location + count), ptr);
+    return count;
+  }
+
+  write(mod: DuckDBWasmModule, fileId: number, ptr: number, bytes: number, location: number): number {
+    const path = this.path(mod, fileId);
+    if (!path) {
+      failWith(mod, `duckdb: unknown file id ${fileId}`);
+      return 0;
+    }
+    const image = this.images.get(path) ?? new Uint8Array(0);
+    const end = location + bytes;
+    if (end > image.byteLength) {
+      const grown = new Uint8Array(end);
+      grown.set(image);
+      this.images.set(path, grown);
+    }
+    const target = this.images.get(path)!;
+    target.set(mod.HEAPU8.subarray(ptr, ptr + bytes), location);
+    return bytes;
+  }
+
+  truncate(mod: DuckDBWasmModule, fileId: number, size: number): void {
+    const path = this.path(mod, fileId);
+    if (!path) return;
+    const image = this.images.get(path) ?? new Uint8Array(0);
+    if (size === image.byteLength) return;
+    const resized = new Uint8Array(size);
+    resized.set(image.subarray(0, Math.min(size, image.byteLength)));
+    this.images.set(path, resized);
+  }
+
+  forget(path: string): void {
+    this.images.delete(path);
+    for (const [id, known] of this.#paths) if (known === path) this.#paths.delete(id);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// The database
+
+export class DuckDB {
+  readonly #mod: DuckDBWasmModule;
+  readonly #files: Files;
+  #connection = 0;
+
+  private constructor(mod: DuckDBWasmModule, files: Files) {
+    this.#mod = mod;
+    this.#files = files;
+  }
+
+  /** Instantiate the module. Cheap enough to do once per object, not per query. */
+  static async create(options: { print?: (text: string) => void } = {}): Promise<DuckDB> {
+    const files = new Files();
+    const mod = await createDuckDB({
+      print: options.print ?? (() => {}),
+      printErr: options.print ?? (() => {}),
+      // `main()` in the module is empty, and running it would call into a
+      // runtime that has nothing to do.
+      noInitialRun: true,
+      instantiateWasm(imports, receive) {
+        // Workers forbid `new WebAssembly.Module` (compilation), not
+        // instantiation of a module that is already compiled — and this one
+        // arrives compiled, as a `CompiledWasm` binding.
+        void WebAssembly.instantiate(wasmModule, imports).then((instance) =>
+          receive(instance, wasmModule),
+        );
+        return {};
+      },
+    });
+    installRuntime(mod, files);
+    return new DuckDB(mod, files);
+  }
+
+  /** The DuckDB version string. */
+  get version(): string {
+    return readString(this.#mod, callSRet(this.#mod, "duckdb_web_get_version", [], []));
+  }
+
+  /**
+   * Open a database at `path`.
+   *
+   * The first open of a path is what hands DuckDB its image: a file we were
+   * given with {@link restore}, or an empty buffer that DuckDB initialises as a
+   * new database. After that the path is DuckDB's to read and write in memory.
+   */
+  open(path: string): void {
+    this.#files.primary = path;
+    const response = callSRet(this.#mod, "duckdb_web_open", ["string"], [
+      // `READ_WRITE` explicitly: DuckDB opens every path that is not `:memory:`
+      // read-only by default, which is the right default for a query engine and
+      // the wrong one for a database.
+      JSON.stringify({ path, accessMode: ACCESS_MODE_READ_WRITE } satisfies DuckDBConfig),
+    ]);
+    if (response.status !== STATUS_SUCCESS) throw new DuckDBError(readString(this.#mod, response));
+    dropResponse(this.#mod);
+    this.#connection = this.#mod.ccall("duckdb_web_connect", "number", [], []) as number;
+    if (!this.#connection) throw new DuckDBError("duckdb: connect failed");
+  }
+
+  /** Run a statement, returning Arrow IPC bytes (empty when it has no result). */
+  query(sql: string): Uint8Array {
+    return this.#bytes("duckdb_web_query_run", [this.#connection, sql]);
+  }
+
+  /**
+   * The database's files, as bytes, keyed by name.
+   *
+   * A database is not one file: DuckDB keeps its write-ahead log beside the
+   * database file and does not fold the log in until a checkpoint, and a
+   * checkpoint does not rewrite the header block — so a snapshot of the
+   * database file alone restores to an empty catalogue. The file set is the
+   * unit of durability.
+   *
+   * Not `duckdb_web_copy_file_to_buffer`, which opens the file again and is
+   * refused while the database holds its write lock ("File is already locked
+   * exclusively"). It is also unnecessary: every write lands in the map behind
+   * {@link Files.write}, so after a {@link flush} the map *is* the file set.
+   */
+  /**
+   * The database's files, as bytes, keyed by name.
+   *
+   * Not `duckdb_web_copy_file_to_buffer`, which opens the file again and is
+   * refused while the database holds its write lock ("File is already locked
+   * exclusively"). Every write lands in the map behind {@link Files.write}, so
+   * after a {@link flush} the map is what DuckDB believes is on disk.
+   *
+   * It is not yet a *durable* snapshot. This build keeps the database's blocks
+   * in the write-ahead log — `pragma_database_size()` reports `total_blocks: 0`
+   * — and `CHECKPOINT`, `PRAGMA force_checkpoint` and a destroy/reopen cycle
+   * all leave the file unchanged, so a restored file set comes back empty. See
+   * the README's limits section.
+   */
+  snapshot(): Record<string, Uint8Array> {
+    this.flush();
+    return Object.fromEntries(this.#files.images);
+  }
+
+  /** Hand back a file set from {@link snapshot} for the next {@link open}. */
+  restore(files: Record<string, Uint8Array>): void {
+    for (const [name, bytes] of Object.entries(files)) this.#files.images.set(name, bytes);
+  }
+
+  /** Flush buffered writes into the file image. */
+  flush(): void {
+    this.#mod.ccall("duckdb_web_flush_files", null, [], []);
+  }
+
+  /** Forget a database file, so the next open starts from nothing. */
+  forget(path: string): void {
+    this.#files.forget(path);
+  }
+
+  /** Tear the connection down. */
+  close(): void {
+    if (!this.#connection) return;
+    this.#mod.ccall("duckdb_web_disconnect", null, ["number"], [this.#connection]);
+    this.#connection = 0;
+  }
+
+  #bytes(name: string, args: unknown[]): Uint8Array {
+    const types = args.map((arg) => (typeof arg === "number" ? "number" : "string"));
+    const response = callSRet(this.#mod, name, types, args);
+    if (response.status === STATUS_SUCCESS) return copyOut(this.#mod, response);
+    if (response.status > STATUS_SUCCESS && response.status < STATUS_RETRY) {
+      throw new DuckDBError(readString(this.#mod, response));
+    }
+    dropResponse(this.#mod);
+    throw new DuckDBError(
+      response.status === STATUS_RETRY
+        ? "duckdb: query is still running"
+        : `duckdb: status ${response.status}`,
+    );
+  }
+}
+
+/**
+ * Emscripten's glue reaches into `globalThis.DUCKDB_RUNTIME` for the platform
+ * callbacks the C++ side calls. Only `openFile` has to do real work — see
+ * {@link Files.open} — because a file that is not opened here cannot be opened
+ * at all: there is no emscripten filesystem behind this module. Everything else
+ * exists so that a statement reaching for a protocol this host does not serve
+ * gets a message naming it, instead of a `TypeError` from inside wasm.
+ */
+function installRuntime(mod: DuckDBWasmModule, files: Files): void {
+  const unsupported = (what: string) => () => {
+    failWith(mod, `duckdb: ${what} is not available in this host`);
+    return 0;
+  };
+  const runtime: Record<string, (...args: never[]) => unknown> = {
+    testPlatformFeature: (_mod: unknown, feature: number) =>
+      feature === 1 ? typeof BigInt64Array !== "undefined" : false,
+    // Route every unregistered path to `openFile`, which can always answer.
+    getDefaultDataProtocol: () => PROTOCOL_NODE_FS,
+    openFile: (_mod: unknown, fileId: number, flags: number) => files.open(mod, fileId, flags),
+    readFile: (_mod: unknown, fileId: number, ptr: number, bytes: number, location: number) =>
+      files.read(mod, fileId, ptr, bytes, location),
+    writeFile: (_mod: unknown, fileId: number, ptr: number, bytes: number, location: number) =>
+      files.write(mod, fileId, ptr, bytes, location),
+    truncateFile: (_mod: unknown, fileId: number, size: number) => {
+      files.truncate(mod, fileId, size);
+      return 0;
+    },
+    getLastFileModificationTime: () => 0,
+    progressUpdate: () => {},
+    syncFile: () => {},
+    closeFile: () => {},
+    dropFile: () => {},
+    // One flat namespace: the database is the only file anything opens.
+    checkDirectory: () => true,
+    createDirectory: () => {},
+    // DuckDB decides "new database" versus "corrupt database" from this, so it
+    // has to tell the truth: a path we hold nothing for does not exist yet.
+    checkFile: (_mod: unknown, ptr: number, len: number) =>
+      files.images.has(new TextDecoder().decode(mod.HEAPU8.subarray(ptr, ptr + len))),
+    listDirectoryEntries: () => false,
+    callScalarUDF: unsupported("a scalar UDF"),
+    glob: unsupported("a glob"),
+    moveFile: unsupported("moving a file"),
+    removeFile: (_mod: unknown, ptr: number, len: number) => {
+      files.forget(new TextDecoder().decode(mod.HEAPU8.subarray(ptr, ptr + len)));
+    },
+    removeDirectory: unsupported("removing a directory"),
+  };
+  (globalThis as { DUCKDB_RUNTIME?: unknown }).DUCKDB_RUNTIME = runtime;
+}
+
+export { PROTOCOL_BUFFER, PROTOCOL_NODE_FS };

@@ -78,7 +78,7 @@ var DuckDB = (() => {
             var b = getMemoryBuffer();
             HEAP8 = new Int8Array(b);
             HEAP16 = new Int16Array(b);
-            HEAPU8 = new Uint8Array(b);
+            Module["HEAPU8"] = HEAPU8 = new Uint8Array(b);
             HEAPU16 = new Uint16Array(b);
             HEAP32 = new Int32Array(b);
             HEAPU32 = new Uint32Array(b);
@@ -97,7 +97,7 @@ var DuckDB = (() => {
 
         function initRuntime() {
             0;
-            wasmExports["rh"]()
+            wasmExports["Ch"]()
         }
 
         function postRun() {
@@ -664,11 +664,6 @@ var DuckDB = (() => {
             return view => (crypto.getRandomValues(view), 0)
         };
         var randomFill = view => (randomFill = initRandomFill())(view);
-
-        function _sched_getcpu() {
-            abort("missing function: sched_getcpu")
-        }
-        _sched_getcpu.stub = true;
         var handleException = e => {
             if (e instanceof ExitStatus || e == "unwind") return EXITSTATUS;
             quit_(1, e)
@@ -745,7 +740,7 @@ var DuckDB = (() => {
         Module["lengthBytesUTF8"] = lengthBytesUTF8;
         Module["stackAlloc"] = stackAlloc;
         var ASM_CONSTS = {
-            2468781: ($0, $1, $2, $3) => {
+            2474093: ($0, $1, $2, $3) => {
                 var url = UTF8ToString($0);
                 if (typeof XMLHttpRequest === "undefined") return 0;
                 const xhr = new XMLHttpRequest;
@@ -795,7 +790,7 @@ var DuckDB = (() => {
                 Module.HEAPU8.set(LEN123, fileOnWasmHeap);
                 return fileOnWasmHeap
             },
-            2470188: ($0, $1, $2, $3, $4, $5) => {
+            2475500: ($0, $1, $2, $3, $4, $5) => {
                 var url = UTF8ToString($0);
                 if (typeof XMLHttpRequest === "undefined") return 0;
                 const xhr = new XMLHttpRequest;
@@ -847,7 +842,7 @@ var DuckDB = (() => {
                 Module.HEAPU8.set(LEN123, fileOnWasmHeap);
                 return fileOnWasmHeap
             },
-            2471808: ($0, $1, $2, $3) => {
+            2477120: ($0, $1, $2, $3) => {
                 var url = UTF8ToString($0);
                 if (typeof XMLHttpRequest === "undefined") return 0;
                 const xhr = new XMLHttpRequest;
@@ -930,7 +925,7 @@ var DuckDB = (() => {
                 Module.HEAPU8.set(LEN123, fileOnWasmHeap);
                 return fileOnWasmHeap
             },
-            2474092: ($0, $1, $2, $3) => {
+            2479404: ($0, $1, $2, $3) => {
                 var url = UTF8ToString($0);
                 if (typeof XMLHttpRequest === "undefined") return 0;
                 const xhr = new XMLHttpRequest;
@@ -980,7 +975,7 @@ var DuckDB = (() => {
                 Module.HEAPU8.set(LEN123, fileOnWasmHeap);
                 return fileOnWasmHeap
             },
-            2475499: ($0, $1, $2, $3, $4, $5) => {
+            2480811: ($0, $1, $2, $3, $4, $5) => {
                 var url = UTF8ToString($0);
                 if (typeof XMLHttpRequest === "undefined") return 0;
                 const xhr = new XMLHttpRequest;
@@ -1036,68 +1031,68 @@ var DuckDB = (() => {
         var _main, _htonl, _htons, _ntohs, _malloc, _setThrew, __emscripten_tempret_set, __emscripten_tempret_get, __emscripten_stack_restore, __emscripten_stack_alloc, _emscripten_stack_get_current, ___cxa_increment_exception_refcount, ___cxa_decrement_exception_refcount, ___cxa_can_catch, ___cxa_get_exception_ptr, wasmMemory, wasmTable;
 
         function assignWasmExports(wasmExports) {
-            _main = Module["_main"] = wasmExports["sh"];
-            Module["_duckdb_web_fs_glob_add_path"] = wasmExports["uh"];
-            Module["_duckdb_web_clear_response"] = wasmExports["vh"];
-            Module["_duckdb_web_fail_with"] = wasmExports["wh"];
-            Module["_duckdb_web_reset"] = wasmExports["xh"];
-            Module["_duckdb_web_connect"] = wasmExports["yh"];
-            Module["_duckdb_web_disconnect"] = wasmExports["zh"];
-            Module["_duckdb_web_flush_files"] = wasmExports["Ah"];
-            Module["_duckdb_web_flush_file"] = wasmExports["Bh"];
-            Module["_duckdb_web_open"] = wasmExports["Ch"];
-            Module["_duckdb_web_get_global_file_info"] = wasmExports["Dh"];
-            Module["_duckdb_web_collect_file_stats"] = wasmExports["Eh"];
-            Module["_duckdb_web_export_file_stats"] = wasmExports["Fh"];
-            Module["_duckdb_web_fs_drop_file"] = wasmExports["Gh"];
-            Module["_duckdb_web_fs_drop_files"] = wasmExports["Hh"];
-            Module["_duckdb_web_fs_glob_file_infos"] = wasmExports["Ih"];
-            Module["_duckdb_web_fs_get_file_info_by_id"] = wasmExports["Jh"];
-            Module["_duckdb_web_fs_get_file_info_by_name"] = wasmExports["Kh"];
-            Module["_duckdb_web_fs_register_file_url"] = wasmExports["Lh"];
-            Module["_duckdb_web_fs_register_file_buffer"] = wasmExports["Mh"];
-            Module["_duckdb_web_copy_file_to_buffer"] = wasmExports["Nh"];
-            Module["_duckdb_web_copy_file_to_path"] = wasmExports["Oh"];
-            Module["_duckdb_web_get_version"] = wasmExports["Ph"];
-            Module["_duckdb_web_get_feature_flags"] = wasmExports["Qh"];
-            Module["_duckdb_web_tokenize"] = wasmExports["Rh"];
-            Module["_duckdb_web_tokenize_buffer"] = wasmExports["Sh"];
-            Module["_duckdb_web_udf_scalar_create"] = wasmExports["Th"];
-            Module["_duckdb_web_prepared_create"] = wasmExports["Uh"];
-            Module["_duckdb_web_prepared_create_buffer"] = wasmExports["Vh"];
-            Module["_duckdb_web_prepared_close"] = wasmExports["Wh"];
-            Module["_duckdb_web_prepared_run"] = wasmExports["Xh"];
-            Module["_duckdb_web_prepared_send"] = wasmExports["Yh"];
-            Module["_duckdb_web_query_run"] = wasmExports["Zh"];
-            Module["_duckdb_web_query_run_buffer"] = wasmExports["_h"];
-            Module["_duckdb_web_pending_query_start"] = wasmExports["$h"];
-            Module["_duckdb_web_pending_query_start_buffer"] = wasmExports["ai"];
-            Module["_duckdb_web_pending_query_poll"] = wasmExports["bi"];
-            Module["_duckdb_web_pending_query_cancel"] = wasmExports["ci"];
-            Module["_duckdb_web_query_fetch_results"] = wasmExports["di"];
-            Module["_duckdb_web_get_tablenames"] = wasmExports["ei"];
-            Module["_duckdb_web_get_tablenames_buffer"] = wasmExports["fi"];
-            Module["_duckdb_web_insert_arrow_from_ipc_stream"] = wasmExports["gi"];
-            Module["_duckdb_web_insert_csv_from_path"] = wasmExports["hi"];
-            Module["_duckdb_web_insert_json_from_path"] = wasmExports["ii"];
-            _htonl = wasmExports["ji"];
-            _htons = wasmExports["ki"];
-            _ntohs = wasmExports["li"];
-            _malloc = Module["_malloc"] = wasmExports["mi"];
-            Module["_free"] = wasmExports["ni"];
-            Module["_calloc"] = wasmExports["oi"];
-            _setThrew = wasmExports["pi"];
-            __emscripten_tempret_set = wasmExports["qi"];
-            __emscripten_tempret_get = wasmExports["ri"];
-            __emscripten_stack_restore = wasmExports["si"];
-            __emscripten_stack_alloc = wasmExports["ti"];
-            _emscripten_stack_get_current = wasmExports["ui"];
-            ___cxa_increment_exception_refcount = wasmExports["vi"];
-            ___cxa_decrement_exception_refcount = wasmExports["wi"];
-            ___cxa_can_catch = wasmExports["xi"];
-            ___cxa_get_exception_ptr = wasmExports["yi"];
-            wasmMemory = wasmExports["qh"];
-            wasmTable = wasmExports["th"]
+            _main = Module["_main"] = wasmExports["Dh"];
+            Module["_duckdb_web_fs_glob_add_path"] = wasmExports["Fh"];
+            Module["_duckdb_web_clear_response"] = wasmExports["Gh"];
+            Module["_duckdb_web_fail_with"] = wasmExports["Hh"];
+            Module["_duckdb_web_reset"] = wasmExports["Ih"];
+            Module["_duckdb_web_connect"] = wasmExports["Jh"];
+            Module["_duckdb_web_disconnect"] = wasmExports["Kh"];
+            Module["_duckdb_web_flush_files"] = wasmExports["Lh"];
+            Module["_duckdb_web_flush_file"] = wasmExports["Mh"];
+            Module["_duckdb_web_open"] = wasmExports["Nh"];
+            Module["_duckdb_web_get_global_file_info"] = wasmExports["Oh"];
+            Module["_duckdb_web_collect_file_stats"] = wasmExports["Ph"];
+            Module["_duckdb_web_export_file_stats"] = wasmExports["Qh"];
+            Module["_duckdb_web_fs_drop_file"] = wasmExports["Rh"];
+            Module["_duckdb_web_fs_drop_files"] = wasmExports["Sh"];
+            Module["_duckdb_web_fs_glob_file_infos"] = wasmExports["Th"];
+            Module["_duckdb_web_fs_get_file_info_by_id"] = wasmExports["Uh"];
+            Module["_duckdb_web_fs_get_file_info_by_name"] = wasmExports["Vh"];
+            Module["_duckdb_web_fs_register_file_url"] = wasmExports["Wh"];
+            Module["_duckdb_web_fs_register_file_buffer"] = wasmExports["Xh"];
+            Module["_duckdb_web_copy_file_to_buffer"] = wasmExports["Yh"];
+            Module["_duckdb_web_copy_file_to_path"] = wasmExports["Zh"];
+            Module["_duckdb_web_get_version"] = wasmExports["_h"];
+            Module["_duckdb_web_get_feature_flags"] = wasmExports["$h"];
+            Module["_duckdb_web_tokenize"] = wasmExports["ai"];
+            Module["_duckdb_web_tokenize_buffer"] = wasmExports["bi"];
+            Module["_duckdb_web_udf_scalar_create"] = wasmExports["ci"];
+            Module["_duckdb_web_prepared_create"] = wasmExports["di"];
+            Module["_duckdb_web_prepared_create_buffer"] = wasmExports["ei"];
+            Module["_duckdb_web_prepared_close"] = wasmExports["fi"];
+            Module["_duckdb_web_prepared_run"] = wasmExports["gi"];
+            Module["_duckdb_web_prepared_send"] = wasmExports["hi"];
+            Module["_duckdb_web_query_run"] = wasmExports["ii"];
+            Module["_duckdb_web_query_run_buffer"] = wasmExports["ji"];
+            Module["_duckdb_web_pending_query_start"] = wasmExports["ki"];
+            Module["_duckdb_web_pending_query_start_buffer"] = wasmExports["li"];
+            Module["_duckdb_web_pending_query_poll"] = wasmExports["mi"];
+            Module["_duckdb_web_pending_query_cancel"] = wasmExports["ni"];
+            Module["_duckdb_web_query_fetch_results"] = wasmExports["oi"];
+            Module["_duckdb_web_get_tablenames"] = wasmExports["pi"];
+            Module["_duckdb_web_get_tablenames_buffer"] = wasmExports["qi"];
+            Module["_duckdb_web_insert_arrow_from_ipc_stream"] = wasmExports["ri"];
+            Module["_duckdb_web_insert_csv_from_path"] = wasmExports["si"];
+            Module["_duckdb_web_insert_json_from_path"] = wasmExports["ti"];
+            _htonl = wasmExports["ui"];
+            _htons = wasmExports["vi"];
+            _ntohs = wasmExports["wi"];
+            _malloc = Module["_malloc"] = wasmExports["xi"];
+            Module["_free"] = wasmExports["yi"];
+            Module["_calloc"] = wasmExports["zi"];
+            _setThrew = wasmExports["Ai"];
+            __emscripten_tempret_set = wasmExports["Bi"];
+            __emscripten_tempret_get = wasmExports["Ci"];
+            __emscripten_stack_restore = wasmExports["Di"];
+            __emscripten_stack_alloc = wasmExports["Ei"];
+            _emscripten_stack_get_current = wasmExports["Fi"];
+            ___cxa_increment_exception_refcount = wasmExports["Gi"];
+            ___cxa_decrement_exception_refcount = wasmExports["Hi"];
+            ___cxa_can_catch = wasmExports["Ii"];
+            ___cxa_get_exception_ptr = wasmExports["Ji"];
+            wasmMemory = wasmExports["Bh"];
+            wasmTable = wasmExports["Eh"]
         }
         var wasmImports = {
             z: function(ptr) {
@@ -1111,7 +1106,7 @@ var DuckDB = (() => {
                 exceptionCaught.push(info);
                 return ___cxa_get_exception_ptr(ptr)
             },
-            ef: function() {
+            pf: function() {
                 if (!exceptionCaught.length) return 0;
                 var info = exceptionCaught[exceptionCaught.length - 1];
                 ___cxa_increment_exception_refcount(info.excPtr);
@@ -1141,7 +1136,7 @@ var DuckDB = (() => {
                 arg2 >>>= 0;
                 return findMatchingCatch([arg0, arg1, arg2])
             },
-            be: () => {
+            fe: () => {
                 if (!exceptionCaught.length) abort("no exception to throw");
                 var info = exceptionCaught.at(-1);
                 var ptr = info.excPtr;
@@ -1152,7 +1147,7 @@ var DuckDB = (() => {
                 ptr = exceptionLast = new CppException(ptr);
                 __Unwind_RaiseException(ptr)
             },
-            Ze: function(ptr) {
+            hf: function(ptr) {
                 ptr >>>= 0;
                 if (!ptr) return;
                 var info = new ExceptionInfo(ptr);
@@ -1174,27 +1169,27 @@ var DuckDB = (() => {
                 uncaughtExceptionCount++;
                 __Unwind_RaiseException(ptr)
             },
-            Da: () => uncaughtExceptionCount,
+            Ca: () => uncaughtExceptionCount,
             c: function(ptr) {
                 ptr >>>= 0;
                 ptr = exceptionLast ??= new CppException(ptr);
                 __Unwind_Resume(ptr)
             },
-            Vg: function(fd, addr, len) {
+            wh: function(fd, addr, len) {
                 addr >>>= 0;
                 var sock = getSocketFromFD(fd);
                 var info = getSocketAddress(addr, len);
                 sock.sock_ops.bind(sock, info.addr, info.port);
                 return 0
             },
-            Ug: function(fd, addr, len) {
+            vh: function(fd, addr, len) {
                 addr >>>= 0;
                 var sock = getSocketFromFD(fd);
                 var info = getSocketAddress(addr, len);
                 sock.sock_ops.connect(sock, info.addr, info.port);
                 return 0
             },
-            Mf: function(dirfd, path) {
+            dg: function(dirfd, path) {
                 path >>>= 0
             },
             wb: function(fd, cmd, varargs) {
@@ -1202,21 +1197,21 @@ var DuckDB = (() => {
                 SYSCALLS.varargs = varargs;
                 return 0
             },
-            Lf: function(fd, buf) {
+            cg: function(fd, buf) {
                 buf >>>= 0
             },
-            Ef: function(fd, length) {
+            Yf: function(fd, length) {
                 length = bigintToI53Checked(length)
             },
-            Nf: function(buf, size) {
+            eg: function(buf, size) {
                 buf >>>= 0;
                 size >>>= 0
             },
-            Cf: function(fd, dirp, count) {
+            Wf: function(fd, dirp, count) {
                 dirp >>>= 0;
                 count >>>= 0
             },
-            Ng: function(fd, addr, len) {
+            oh: function(fd, addr, len) {
                 addr >>>= 0;
                 len >>>= 0;
                 var sock = getSocketFromFD(fd);
@@ -1224,14 +1219,14 @@ var DuckDB = (() => {
                 writeSockaddr(addr, sock.family, sock.daddr, sock.dport, len);
                 return 0
             },
-            Og: function(fd, addr, len) {
+            ph: function(fd, addr, len) {
                 addr >>>= 0;
                 len >>>= 0;
                 var sock = getSocketFromFD(fd);
                 writeSockaddr(addr, sock.family, sock.saddr || "0.0.0.0", sock.sport, len);
                 return 0
             },
-            Rg: function(fd, level, optname, optval, optlen) {
+            sh: function(fd, level, optname, optval, optlen) {
                 optval >>>= 0;
                 optlen >>>= 0;
                 var sock = getSocketFromFD(fd);
@@ -1248,32 +1243,32 @@ var DuckDB = (() => {
                 SYSCALLS.varargs = varargs;
                 return 0
             },
-            Hf: function(path, buf) {
+            $f: function(path, buf) {
                 path >>>= 0;
                 buf >>>= 0
             },
-            Df: function(dirfd, path) {
+            Xf: function(dirfd, path) {
                 path >>>= 0
             },
-            If: function(dirfd, path, buf) {
+            ag: function(dirfd, path, buf) {
                 path >>>= 0;
                 buf >>>= 0
             },
-            Xd: function(dirfd, path, flags, varargs) {
+            $d: function(dirfd, path, flags, varargs) {
                 path >>>= 0;
                 varargs >>>= 0;
                 SYSCALLS.varargs = varargs
             },
-            Sg: function(fds, nfds) {
+            th: function(fds, nfds) {
                 fds >>>= 0;
                 var count = doPollSync(fds, nfds);
                 return count
             },
-            Tg: function(fds, nfds) {
+            uh: function(fds, nfds) {
                 fds >>>= 0;
                 return doPollSync(fds, nfds)
             },
-            Pg: function(fd, buf, len, flags, addr, alen) {
+            qh: function(fd, buf, len, flags, addr, alen) {
                 buf >>>= 0;
                 len >>>= 0;
                 addr >>>= 0;
@@ -1285,47 +1280,47 @@ var DuckDB = (() => {
                 HEAPU8.set(msg.buffer, buf >>> 0);
                 return msg.buffer.byteLength
             },
-            zf: function(olddirfd, oldpath, newdirfd, newpath) {
+            Tf: function(olddirfd, oldpath, newdirfd, newpath) {
                 oldpath >>>= 0;
                 newpath >>>= 0
             },
-            ge: function(path) {
+            ke: function(path) {
                 path >>>= 0
             },
-            Qg: function(fd, buf, len, flags, addr) {
+            rh: function(fd, buf, len, flags, addr) {
                 buf >>>= 0;
                 len >>>= 0;
                 addr >>>= 0
             },
-            Pd: function(fd, level, optname, optval) {
+            Wd: function(fd, level, optname, optval) {
                 optval >>>= 0;
                 getSocketFromFD(fd);
                 return -50
             },
-            Xg: fd => {
+            yh: fd => {
                 getSocketFromFD(fd);
                 return -52
             },
-            Oe: () => {},
-            Kf: function(path, buf) {
+            Ve: () => {},
+            bg: function(path, buf) {
                 path >>>= 0;
                 buf >>>= 0
             },
-            Of: function(path, size, buf) {
+            fg: function(path, size, buf) {
                 path >>>= 0;
                 size >>>= 0;
                 buf >>>= 0
             },
-            he: function(dirfd, path) {
+            le: function(dirfd, path) {
                 path >>>= 0
             },
-            ph: () => abort(""),
-            af: __emval_create_invoker,
-            bf: __emval_decref,
-            cf: __emval_get_global,
-            $e: __emval_invoke,
-            _e: __emval_run_destructors,
-            Uf: function(time, tmPtr) {
+            Ah: () => abort(""),
+            cf: __emval_create_invoker,
+            df: __emval_decref,
+            ef: __emval_get_global,
+            bf: __emval_invoke,
+            af: __emval_run_destructors,
+            Rf: function(time, tmPtr) {
                 time = bigintToI53Checked(time);
                 tmPtr >>>= 0;
                 var date = new Date(time * 1e3);
@@ -1347,7 +1342,7 @@ var DuckDB = (() => {
                 HEAP32[tmPtr + 32 >>> 2 >>> 0] = dst;
                 return 0
             },
-            eg: function(timezone, daylight, std_name, dst_name) {
+            og: function(timezone, daylight, std_name, dst_name) {
                 timezone >>>= 0;
                 daylight >>>= 0;
                 std_name >>>= 0;
@@ -1377,7 +1372,7 @@ var DuckDB = (() => {
                     stringToUTF8(summerName, std_name, 17)
                 }
             },
-            nh: function(clk_id, ignored_precision, ptime) {
+            Ze: function(clk_id, ignored_precision, ptime) {
                 ignored_precision = bigintToI53Checked(ignored_precision);
                 ptime >>>= 0;
                 if (!checkWasiClock(clk_id)) return 28;
@@ -1389,37 +1384,79 @@ var DuckDB = (() => {
                 HEAP64[ptime >>> 3 >>> 0] = BigInt(nsec);
                 return 0
             },
-            _d: function(fileId) {
+            vf: function(path, pathLen) {
+                path >>>= 0;
+                return globalThis.DUCKDB_RUNTIME.createDirectory(Module, path, pathLen)
+            },
+            wf: function(path, pathLen) {
+                path >>>= 0;
+                return globalThis.DUCKDB_RUNTIME.checkDirectory(Module, path, pathLen)
+            },
+            tf: function(path, pathLen) {
+                path >>>= 0;
+                return globalThis.DUCKDB_RUNTIME.listDirectoryEntries(Module, path, pathLen)
+            },
+            uf: function(path, pathLen) {
+                path >>>= 0;
+                return globalThis.DUCKDB_RUNTIME.removeDirectory(Module, path, pathLen)
+            },
+            ce: function(fileId) {
                 return globalThis.DUCKDB_RUNTIME.closeFile(Module, fileId)
             },
-            nf: function(fileName, fileNameLen) {
+            zf: function(fileName, fileNameLen) {
                 fileName >>>= 0;
                 return globalThis.DUCKDB_RUNTIME.dropFile(Module, fileName, fileNameLen)
             },
-            of: function(fileId, buf, size, location) {
+            rf: function(path, pathLen) {
+                path >>>= 0;
+                return globalThis.DUCKDB_RUNTIME.checkFile(Module, path, pathLen)
+            },
+            sf: function(from, fromLen, to, toLen) {
+                from >>>= 0;
+                to >>>= 0;
+                return globalThis.DUCKDB_RUNTIME.moveFile(Module, from, fromLen, to, toLen)
+            },
+            yf: function(fileId, flags) {
+                return globalThis.DUCKDB_RUNTIME.openFile(Module, fileId, flags)
+            },
+            Qc: function(fileId, buf, size, location) {
+                buf >>>= 0;
+                return globalThis.DUCKDB_RUNTIME.readFile(Module, fileId, buf, size, location)
+            },
+            xf: function(fileId, newSize) {
+                return globalThis.DUCKDB_RUNTIME.truncateFile(Module, fileId, newSize)
+            },
+            xd: function(fileId, buf, size, location) {
                 buf >>>= 0;
                 return globalThis.DUCKDB_RUNTIME.writeFile(Module, fileId, buf, size, location)
             },
-            Zd: function(feature) {
+            Af: function(Module) {
+                return globalThis.DUCKDB_RUNTIME.getDefaultDataProtocol(Module)
+            },
+            qf: function(path, pathLen) {
+                path >>>= 0;
+                return globalThis.DUCKDB_RUNTIME.glob(Module, path, pathLen)
+            },
+            be: function(feature) {
                 return globalThis.DUCKDB_RUNTIME.testPlatformFeature(Module, feature)
             },
-            qf: function(funcId, descPtr, descSize, ptrsPtr, ptrsSize, response) {
+            Cf: function(funcId, descPtr, descSize, ptrsPtr, ptrsSize, response) {
                 funcId >>>= 0;
                 descSize >>>= 0;
                 ptrsSize >>>= 0;
                 return globalThis.DUCKDB_RUNTIME.callScalarUDF(Module, funcId, descPtr, descSize, ptrsPtr, ptrsSize, response)
             },
-            zc: function(code, sigPtr, argbuf) {
+            wc: function(code, sigPtr, argbuf) {
                 code >>>= 0;
                 sigPtr >>>= 0;
                 argbuf >>>= 0;
                 return runEmAsmFunction(code, sigPtr, argbuf)
             },
-            oh: function() {
+            _e: function() {
                 return getHeapMax()
             },
-            Td: _emscripten_get_now,
-            xf: function(requestedSize) {
+            Vd: _emscripten_get_now,
+            Jf: function(requestedSize) {
                 requestedSize >>>= 0;
                 var oldSize = HEAPU8.length;
                 var maxHeapSize = getHeapMax();
@@ -1433,7 +1470,7 @@ var DuckDB = (() => {
                 }
                 return false
             },
-            Af: function(__environ, environ_buf) {
+            Of: function(__environ, environ_buf) {
                 __environ >>>= 0;
                 environ_buf >>>= 0;
                 var bufSize = 0;
@@ -1446,7 +1483,7 @@ var DuckDB = (() => {
                 }
                 return 0
             },
-            Jf: function(penviron_count, penviron_buf_size) {
+            Uf: function(penviron_count, penviron_buf_size) {
                 penviron_count >>>= 0;
                 penviron_buf_size >>>= 0;
                 var strings = getEnvStrings();
@@ -1456,9 +1493,9 @@ var DuckDB = (() => {
                 HEAPU32[penviron_buf_size >>> 2 >>> 0] = bufSize;
                 return 0
             },
-            jh: _exit,
-            sc: () => 52,
-            Mg: function(fd, pbuf) {
+            nh: _exit,
+            rc: () => 52,
+            eh: function(fd, pbuf) {
                 pbuf >>>= 0;
                 var rightsBase = 0;
                 if (fd == 0) rightsBase = 2;
@@ -1470,33 +1507,33 @@ var DuckDB = (() => {
                 HEAP64[pbuf + 16 >>> 3 >>> 0] = BigInt(0);
                 return 0
             },
-            Gf: function(fd, iov, iovcnt, offset, pnum) {
+            _f: function(fd, iov, iovcnt, offset, pnum) {
                 iov >>>= 0;
                 iovcnt >>>= 0;
                 offset = bigintToI53Checked(offset);
                 pnum >>>= 0;
                 return 52
             },
-            Ff: function(fd, iov, iovcnt, offset, pnum) {
+            Zf: function(fd, iov, iovcnt, offset, pnum) {
                 iov >>>= 0;
                 iovcnt >>>= 0;
                 offset = bigintToI53Checked(offset);
                 pnum >>>= 0;
                 return 52
             },
-            Je: function(fd, iov, iovcnt, pnum) {
+            Ie: function(fd, iov, iovcnt, pnum) {
                 iov >>>= 0;
                 iovcnt >>>= 0;
                 pnum >>>= 0;
                 return 52
             },
-            Ig: function(fd, offset, whence, newOffset) {
+            _g: function(fd, offset, whence, newOffset) {
                 offset = bigintToI53Checked(offset);
                 newOffset >>>= 0;
                 return 70
             },
-            Bf: () => 52,
-            Od: function(fd, iov, iovcnt, pnum) {
+            Vf: () => 52,
+            Ld: function(fd, iov, iovcnt, pnum) {
                 iov >>>= 0;
                 iovcnt >>>= 0;
                 pnum >>>= 0;
@@ -1511,7 +1548,7 @@ var DuckDB = (() => {
                 HEAPU32[pnum >>> 2 >>> 0] = num;
                 return 0
             },
-            Wg: function(node, service, hint, out) {
+            xh: function(node, service, hint, out) {
                 node >>>= 0;
                 service >>>= 0;
                 hint >>>= 0;
@@ -1602,7 +1639,7 @@ var DuckDB = (() => {
                 HEAPU32[out >>> 2 >>> 0] = ai;
                 return 0
             },
-            Ne: function(sa, salen, node, nodelen, serv, servlen, flags) {
+            Ue: function(sa, salen, node, nodelen, serv, servlen, flags) {
                 sa >>>= 0;
                 node >>>= 0;
                 serv >>>= 0;
@@ -1641,7 +1678,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Lc: function(index, a1, a2) {
+            Mc: function(index, a1, a2) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2)
@@ -1661,7 +1698,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ah: function(index, a1, a2, a3) {
+            dh: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -1671,7 +1708,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Eb: function(index, a1, a2) {
+            Cb: function(index, a1, a2) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2)
@@ -1681,7 +1718,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ue: function(index, a1, a2, a3) {
+            ve: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -1691,7 +1728,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Yb: function(index, a1, a2, a3, a4) {
+            _b: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -1701,7 +1738,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Cb: function(index, a1, a2, a3, a4, a5) {
+            Bb: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -1711,7 +1748,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ib: function(index, a1, a2, a3, a4, a5, a6) {
+            lb: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -1721,7 +1758,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            nc: function(index, a1, a2, a3) {
+            pc: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -1731,7 +1768,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            gb: function(index, a1, a2, a3, a4) {
+            fb: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -1741,7 +1778,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            je: function(index, a1, a2) {
+            ne: function(index, a1, a2) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2)
@@ -1751,7 +1788,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ie: function(index, a1, a2, a3, a4) {
+            Qe: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -1761,7 +1798,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            jb: function(index, a1, a2, a3, a4, a5) {
+            mb: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -1771,7 +1808,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ib: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Lb: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -1781,7 +1818,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ce: function(index, a1) {
+            Ke: function(index, a1) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1)
@@ -1791,7 +1828,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            mc: function(index, a1, a2, a3) {
+            oc: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -1811,7 +1848,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            xe: function(index, a1, a2, a3) {
+            ye: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -1821,7 +1858,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Tc: function(index, a1, a2, a3, a4) {
+            Rc: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -1841,7 +1878,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            kb: function(index, a1, a2, a3, a4, a5) {
+            nb: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -1851,7 +1888,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Jb: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Mb: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -1871,7 +1908,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Pa: function(index, a1) {
+            Ra: function(index, a1) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1)
@@ -1881,7 +1918,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Tf: function(index, a1, a2) {
+            Qf: function(index, a1, a2) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2)
@@ -1891,7 +1928,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Xf: function(index, a1, a2) {
+            Mf: function(index, a1, a2) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2)
@@ -1911,7 +1948,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            sd: function(index, a1, a2, a3, a4) {
+            Oc: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -1921,7 +1958,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Xc: function(index, a1, a2, a3, a4, a5) {
+            Uc: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -1941,7 +1978,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Sf: function(index, a1, a2) {
+            Pf: function(index, a1, a2) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2)
@@ -1951,7 +1988,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Yf: function(index, a1, a2) {
+            Nf: function(index, a1, a2) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2)
@@ -1961,7 +1998,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Bb: function(index, a1, a2, a3) {
+            Ab: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -1981,7 +2018,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ga: function(index, a1, a2) {
+            Fa: function(index, a1, a2) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2)
@@ -1991,7 +2028,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            de: function(index, a1, a2, a3) {
+            he: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -2001,7 +2038,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ka: function(index, a1, a2, a3, a4) {
+            ja: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -2011,7 +2048,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ae: function(index, a1, a2, a3, a4, a5) {
+            ee: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -2021,7 +2058,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            $d: function(index, a1, a2, a3, a4, a5, a6) {
+            de: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -2031,7 +2068,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            $f: function(index, a1, a2, a3) {
+            lg: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -2041,7 +2078,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Bd: function(index, a1, a2) {
+            Cd: function(index, a1, a2) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2)
@@ -2051,7 +2088,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            dc: function(index, a1, a2, a3, a4) {
+            ec: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -2071,7 +2108,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ub: function(index, a1, a2, a3) {
+            Vb: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -2081,7 +2118,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            pe: function(index, a1, a2, a3, a4) {
+            De: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -2101,7 +2138,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Fg: function(index, a1, a2, a3, a4) {
+            fh: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -2121,7 +2158,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ye: function(index, a1, a2, a3, a4, a5) {
+            $e: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -2141,7 +2178,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            bg: function(index, a1, a2, a3, a4, a5, a6) {
+            ng: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -2181,7 +2218,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            pb: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            hb: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -2191,7 +2228,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ac: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            Yb: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -2231,7 +2268,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            oe: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14) {
+            Ce: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14)
@@ -2261,7 +2298,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            re: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
+            Fe: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12)
@@ -2271,7 +2308,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ne: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14) {
+            Be: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14)
@@ -2281,7 +2318,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            df: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18) {
+            ff: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18)
@@ -2291,7 +2328,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            le: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
+            ze: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11)
@@ -2301,7 +2338,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            kg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            Pg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -2311,7 +2348,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            qe: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            Ee: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -2321,7 +2358,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ke: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
+            Re: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11)
@@ -2331,7 +2368,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            me: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17) {
+            Ae: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17)
@@ -2341,7 +2378,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ec: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Gc: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -2351,7 +2388,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            hd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            ld: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -2361,7 +2398,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Cg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            Xg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -2371,7 +2408,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Fd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            Kd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -2391,7 +2428,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            gd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            kd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -2411,7 +2448,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Pe: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14) {
+            We: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14)
@@ -2421,7 +2458,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ja: function(index, a1, a2, a3, a4, a5, a6) {
+            ka: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -2431,7 +2468,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            tc: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            lc: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -2441,7 +2478,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            td: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Td: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -2451,7 +2488,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Qd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Md: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -2461,7 +2498,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            dg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16) {
+            Jg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16)
@@ -2471,7 +2508,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Te: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) {
+            ue: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13)
@@ -2501,7 +2538,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            xc: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Nc: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -2511,7 +2548,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Wd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            ud: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -2521,7 +2558,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Qe: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            He: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -2531,7 +2568,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            tg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            Wg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -2541,7 +2578,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            pg: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Ug: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -2551,7 +2588,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Pb: function(index, a1, a2, a3, a4, a5, a6) {
+            Qb: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -2561,7 +2598,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            jg: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Og: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -2571,7 +2608,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ig: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Ng: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -2581,7 +2618,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Re: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            se: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -2611,7 +2648,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Lb: function(index, a1, a2, a3, a4, a5, a6) {
+            Ob: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -2631,7 +2668,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            hg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            Mg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -2641,7 +2678,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            gg: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Lg: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -2651,7 +2688,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Zb: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
+            ac: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11)
@@ -2661,7 +2698,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            hf: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            kf: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -2681,7 +2718,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Mb: function(index, a1, a2, a3, a4, a5, a6) {
+            Hb: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -2691,7 +2728,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            lb: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            jb: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -2701,7 +2738,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Le: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Se: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -2711,7 +2748,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            cc: function(index, a1, a2, a3, a4, a5, a6) {
+            dc: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -2721,7 +2758,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            jf: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            lf: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -2761,7 +2798,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            xa: function(index, a1, a2, a3, a4, a5) {
+            Aa: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -2771,7 +2808,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Fa: function(index, a1, a2, a3, a4, a5, a6) {
+            Ea: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -2781,7 +2818,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            xd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            yd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -2791,7 +2828,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            sf: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Ef: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -2801,7 +2838,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ve: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            pe: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -2811,7 +2848,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ad: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Bd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -2821,7 +2858,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            fe: function(index, a1, a2, a3, a4, a5, a6) {
+            je: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -2831,7 +2868,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ab: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            zb: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -2841,7 +2878,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            eb: function(index, a1, a2, a3, a4, a5) {
+            db: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -2851,7 +2888,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Jg: function(index, a1, a2, a3, a4, a5, a6) {
+            ih: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -2871,57 +2908,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            cb: function(index, a1, a2, a3, a4, a5) {
-                var sp = stackSave();
-                try {
-                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
-                } catch (e) {
-                    stackRestore(sp);
-                    if (!(e instanceof EmscriptenEH)) throw e;
-                    _setThrew(1, 0)
-                }
-            },
-            Se: function(index, a1, a2, a3, a4, a5, a6) {
-                var sp = stackSave();
-                try {
-                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
-                } catch (e) {
-                    stackRestore(sp);
-                    if (!(e instanceof EmscriptenEH)) throw e;
-                    _setThrew(1, 0)
-                }
-            },
-            ye: function(index, a1, a2, a3, a4, a5, a6, a7) {
-                var sp = stackSave();
-                try {
-                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
-                } catch (e) {
-                    stackRestore(sp);
-                    if (!(e instanceof EmscriptenEH)) throw e;
-                    _setThrew(1, 0)
-                }
-            },
-            mg: function(index, a1, a2, a3, a4, a5, a6, a7) {
-                var sp = stackSave();
-                try {
-                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
-                } catch (e) {
-                    stackRestore(sp);
-                    if (!(e instanceof EmscriptenEH)) throw e;
-                    _setThrew(1, 0)
-                }
-            },
-            eh: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
-                var sp = stackSave();
-                try {
-                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
-                } catch (e) {
-                    stackRestore(sp);
-                    if (!(e instanceof EmscriptenEH)) throw e;
-                    _setThrew(1, 0)
-                }
-            },
-            $a: function(index, a1, a2, a3, a4, a5) {
+            eb: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -2941,27 +2928,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Rd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
-                var sp = stackSave();
-                try {
-                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
-                } catch (e) {
-                    stackRestore(sp);
-                    if (!(e instanceof EmscriptenEH)) throw e;
-                    _setThrew(1, 0)
-                }
-            },
-            dh: function(index, a1, a2, a3, a4, a5, a6) {
-                var sp = stackSave();
-                try {
-                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
-                } catch (e) {
-                    stackRestore(sp);
-                    if (!(e instanceof EmscriptenEH)) throw e;
-                    _setThrew(1, 0)
-                }
-            },
-            ld: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Xe: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -2971,7 +2938,77 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            kh: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
+            Rg: function(index, a1, a2, a3, a4, a5, a6, a7) {
+                var sp = stackSave();
+                try {
+                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
+                } catch (e) {
+                    stackRestore(sp);
+                    if (!(e instanceof EmscriptenEH)) throw e;
+                    _setThrew(1, 0)
+                }
+            },
+            Bg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+                var sp = stackSave();
+                try {
+                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
+                } catch (e) {
+                    stackRestore(sp);
+                    if (!(e instanceof EmscriptenEH)) throw e;
+                    _setThrew(1, 0)
+                }
+            },
+            Za: function(index, a1, a2, a3, a4, a5) {
+                var sp = stackSave();
+                try {
+                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
+                } catch (e) {
+                    stackRestore(sp);
+                    if (!(e instanceof EmscriptenEH)) throw e;
+                    _setThrew(1, 0)
+                }
+            },
+            oe: function(index, a1, a2, a3, a4, a5, a6) {
+                var sp = stackSave();
+                try {
+                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
+                } catch (e) {
+                    stackRestore(sp);
+                    if (!(e instanceof EmscriptenEH)) throw e;
+                    _setThrew(1, 0)
+                }
+            },
+            Nd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+                var sp = stackSave();
+                try {
+                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
+                } catch (e) {
+                    stackRestore(sp);
+                    if (!(e instanceof EmscriptenEH)) throw e;
+                    _setThrew(1, 0)
+                }
+            },
+            Ag: function(index, a1, a2, a3, a4, a5, a6) {
+                var sp = stackSave();
+                try {
+                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
+                } catch (e) {
+                    stackRestore(sp);
+                    if (!(e instanceof EmscriptenEH)) throw e;
+                    _setThrew(1, 0)
+                }
+            },
+            nd: function(index, a1, a2, a3, a4, a5, a6, a7) {
+                var sp = stackSave();
+                try {
+                    return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
+                } catch (e) {
+                    stackRestore(sp);
+                    if (!(e instanceof EmscriptenEH)) throw e;
+                    _setThrew(1, 0)
+                }
+            },
+            Gg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12)
@@ -2991,7 +3028,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ac: function(index, a1, a2, a3) {
+            xc: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -3031,7 +3068,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Qb: function(index, a1, a2, a3, a4, a5, a6) {
+            Ub: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3041,7 +3078,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Id: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Pd: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -3051,7 +3088,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            dd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            hd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -3061,7 +3098,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            tf: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Ff: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -3071,7 +3108,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            yd: function(index, a1, a2, a3, a4, a5, a6) {
+            zd: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3081,7 +3118,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Oc: function(index, a1, a2, a3, a4) {
+            Zc: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -3091,7 +3128,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            mh: function(index, a1, a2, a3, a4, a5) {
+            lh: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3111,7 +3148,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            lc: function(index, a1, a2, a3, a4) {
+            vc: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -3121,7 +3158,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Gc: function(index, a1, a2, a3, a4, a5) {
+            Dc: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3131,7 +3168,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Jd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Xd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -3141,7 +3178,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            se: function(index, a1, a2, a3, a4) {
+            Ge: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -3151,7 +3188,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Zf: function(index, a1, a2, a3, a4, a5) {
+            jg: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3161,7 +3198,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            _f: function(index, a1, a2, a3, a4, a5, a6) {
+            kg: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3171,7 +3208,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            xb: function(index, a1, a2, a3, a4, a5) {
+            yb: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3211,7 +3248,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Md: function(index, a1, a2, a3) {
+            Rd: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -3221,7 +3258,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Nc: function(index, a1, a2, a3) {
+            Fc: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -3231,7 +3268,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            We: function(index, a1, a2, a3, a4, a5) {
+            _d: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3241,7 +3278,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Yg: function(index, a1, a2, a3) {
+            zh: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -3306,7 +3343,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            Aa: function(index, a1, a2, a3) {
+            za: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -3328,7 +3365,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            Za: function(index, a1, a2, a3, a4, a5) {
+            $a: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3339,7 +3376,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            id: function(index, a1, a2, a3, a4, a5, a6) {
+            md: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3350,7 +3387,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            ng: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Sg: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -3361,7 +3398,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            ie: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            me: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -3372,7 +3409,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            mb: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            kb: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -3383,7 +3420,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            za: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            ya: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -3394,7 +3431,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            Qa: function(index, a1, a2, a3, a4, a5) {
+            Pa: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3405,7 +3442,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            rc: function(index, a1, a2, a3, a4, a5, a6) {
+            uc: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3416,7 +3453,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            _c: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Wc: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -3427,7 +3464,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            Dc: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Bc: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -3438,7 +3475,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            Ae: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            re: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -3460,7 +3497,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            gh: function(index, a1, a2, a3, a4, a5) {
+            Dg: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3471,7 +3508,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            Kb: function(index, a1, a2, a3, a4, a5, a6) {
+            Nb: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3493,7 +3530,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            kd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            qd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -3504,7 +3541,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            od: function(index, a1, a2, a3, a4, a5, a6) {
+            ed: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3515,7 +3552,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            nd: function(index, a1, a2, a3, a4, a5) {
+            od: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3526,7 +3563,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            Ed: function(index, a1, a2, a3, a4, a5, a6) {
+            Jd: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3559,7 +3596,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            vc: function(index, a1, a2, a3, a4, a5) {
+            kc: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3581,7 +3618,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            $c: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Xc: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -3603,7 +3640,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            fh: function(index, a1, a2, a3, a4, a5, a6) {
+            Cg: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3625,7 +3662,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            ag: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            mg: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -3647,7 +3684,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            we: function(index, a1, a2, a3) {
+            qe: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -3669,7 +3706,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            fb: function(index, a1, a2, a3, a4) {
+            gb: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -3680,7 +3717,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            bc: function(index, a1, a2, a3) {
+            Zb: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3)
@@ -3691,7 +3728,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            lf: function(index, a1, a2, a3, a4) {
+            nf: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -3702,7 +3739,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            bh: function(index, a1, a2, a3, a4, a5) {
+            yg: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3713,7 +3750,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            Kg: function(index, a1, a2, a3, a4) {
+            jh: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -3724,7 +3761,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            rf: function(index, a1, a2, a3, a4, a5) {
+            Df: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -3779,7 +3816,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            Me: function(index, a1, a2, a3, a4) {
+            Te: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -3812,7 +3849,7 @@ var DuckDB = (() => {
                     return 0n
                 }
             },
-            Be: function(index, a1, a2, a3, a4, a5, a6) {
+            Je: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     return getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3853,7 +3890,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            De: function(index, a1, a2, a3, a4, a5, a6) {
+            Le: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3863,7 +3900,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Vf: function(index, a1, a2, a3) {
+            Kf: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3)
@@ -3873,7 +3910,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Uc: function(index, a1, a2, a3, a4) {
+            Sc: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -3893,7 +3930,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Wf: function(index, a1, a2, a3) {
+            Lf: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3)
@@ -3903,7 +3940,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Vc: function(index, a1, a2, a3, a4) {
+            Tc: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -3923,7 +3960,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            pd: function(index, a1, a2, a3) {
+            cd: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3)
@@ -3933,7 +3970,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            pf: function(index, a1, a2, a3) {
+            Bf: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3)
@@ -3953,7 +3990,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            rd: function(index, a1, a2, a3, a4) {
+            td: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -3963,7 +4000,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Yc: function(index, a1, a2, a3, a4, a5, a6) {
+            ad: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -3973,7 +4010,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Zc: function(index, a1, a2, a3, a4, a5, a6) {
+            bd: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -4053,7 +4090,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Sc: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
+            Pc: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11)
@@ -4063,7 +4100,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ke: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
+            xe: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12)
@@ -4083,7 +4120,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Wc: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) {
+            Vc: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
@@ -4093,7 +4130,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Pf: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) {
+            gg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13)
@@ -4103,7 +4140,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ze: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Ye: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4113,7 +4150,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            lh: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            Hg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -4123,7 +4160,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ra: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Qa: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4133,7 +4170,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            sg: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            qg: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4143,7 +4180,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Qf: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            hg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4153,7 +4190,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Bg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            xg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4163,7 +4200,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ue: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            we: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4173,7 +4210,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Bc: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            yc: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4183,7 +4220,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            nb: function(index, a1, a2, a3, a4, a5, a6) {
+            ob: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -4193,7 +4230,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ob: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Ib: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4203,7 +4240,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            jd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            pd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4223,7 +4260,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Vd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Hd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4233,7 +4270,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            qd: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            sd: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4243,7 +4280,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Rf: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            ig: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4253,7 +4290,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Cd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            Dd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4283,7 +4320,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            cg: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Ig: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4293,7 +4330,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            zd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Ad: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4303,7 +4340,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Dg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            ah: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4313,7 +4350,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Eg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            bh: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -4323,7 +4360,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            yb: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) {
+            xb: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13)
@@ -4333,7 +4370,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            cd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
+            gd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11)
@@ -4343,7 +4380,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ag: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            wg: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4353,7 +4390,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            gf: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            jf: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4363,7 +4400,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Fe: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            Ne: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4383,7 +4420,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Kd: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Fd: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4403,7 +4440,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ee: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Me: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4423,7 +4460,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Rc: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            $c: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4433,7 +4470,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ff: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            gf: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4453,7 +4490,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            $b: function(index, a1, a2, a3, a4, a5) {
+            bc: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -4463,7 +4500,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            L: function(index, a1, a2, a3, a4, a5) {
+            K: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -4483,7 +4520,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            db: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            cb: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4493,7 +4530,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Gd: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Ed: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4503,7 +4540,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            vg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            rg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4513,7 +4550,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Hg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
+            hh: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11)
@@ -4523,7 +4560,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Gg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            gh: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -4533,7 +4570,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Qc: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            rd: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4543,7 +4580,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Mc: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Ec: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4553,7 +4590,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            uc: function(index, a1, a2, a3, a4, a5, a6) {
+            mc: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -4563,7 +4600,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Lg: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            kh: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4573,7 +4610,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            qc: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            tc: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4583,7 +4620,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            vf: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Hf: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4593,7 +4630,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            K: function(index, a1, a2, a3, a4, a5) {
+            L: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -4603,7 +4640,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Vb: function(index, a1, a2, a3, a4, a5, a6) {
+            Pb: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -4613,7 +4650,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            _b: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            $b: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4633,7 +4670,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            wg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            sg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -4643,7 +4680,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            pc: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            sc: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4653,7 +4690,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            lg: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Qg: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4663,7 +4700,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            zb: function(index, a1, a2, a3, a4, a5, a6) {
+            Eb: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -4673,7 +4710,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Fc: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Cc: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4683,7 +4720,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            xg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
+            tg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11)
@@ -4693,7 +4730,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            _g: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            Zg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4703,7 +4740,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            yc: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Lc: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4713,7 +4750,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Dd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            Id: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4723,7 +4760,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            yg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
+            ug: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12)
@@ -4733,7 +4770,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Zg: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Yg: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -4743,7 +4780,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            zg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) {
+            vg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13)
@@ -4763,7 +4800,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ad: function(index, a1, a2, a3, a4) {
+            Yc: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -4803,7 +4840,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            bd: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            fd: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4823,7 +4860,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            md: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            dd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -4843,7 +4880,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ch: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            zg: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4853,7 +4890,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            wf: function(index, a1, a2, a3, a4, a5, a6) {
+            If: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -4863,7 +4900,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            hb: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            ib: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -4893,7 +4930,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ce: function(index, a1, a2, a3, a4, a5, a6) {
+            ge: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -4913,7 +4950,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ge: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
+            Oe: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12)
@@ -4943,7 +4980,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            fd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            jd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -4953,7 +4990,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ya: function(index, a1, a2, a3, a4, a5, a6) {
+            xa: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -4983,7 +5020,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            og: function(index, a1, a2, a3, a4, a5, a6) {
+            Tg: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -4993,7 +5030,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            fg: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Kg: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -5003,7 +5040,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ca: function(index, a1, a2, a3, a4, a5) {
+            Ga: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -5013,7 +5050,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ud: function(index, a1, a2, a3, a4, a5, a6) {
+            Ud: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -5023,7 +5060,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            mf: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            of: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -5033,7 +5070,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ed: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            id: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -5043,7 +5080,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ih: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
+            Fg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12)
@@ -5063,7 +5100,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            $g: function(index, a1, a2, a3, a4) {
+            ch: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -5103,7 +5140,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            wc: function(index, a1, a2, a3, a4, a5, a6) {
+            cc: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -5113,7 +5150,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ug: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            $g: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -5123,7 +5160,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            kc: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            nc: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -5133,7 +5170,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Yd: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+            ae: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
@@ -5143,7 +5180,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            kf: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            mf: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -5153,7 +5190,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            uf: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
+            Gf: function(index, a1, a2, a3, a4, a5, a6, a7, a8) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8)
@@ -5163,7 +5200,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Sd: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            Gd: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -5173,7 +5210,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ee: function(index, a1, a2, a3, a4, a5) {
+            ie: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -5183,7 +5220,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Pc: function(index, a1, a2, a3, a4, a5, a6) {
+            _c: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -5193,7 +5230,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            oc: function(index, a1, a2, a3, a4) {
+            qc: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -5203,7 +5240,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Nd: function(index, a1, a2, a3, a4, a5) {
+            Sd: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -5213,7 +5250,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            qg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
+            Vg: function(index, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11)
@@ -5233,7 +5270,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Xe: function(index, a1, a2, a3, a4, a5) {
+            mh: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -5243,7 +5280,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            He: function(index, a1, a2, a3, a4, a5, a6) {
+            Pe: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -5253,7 +5290,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ec: function(index, a1, a2, a3, a4, a5, a6, a7) {
+            fc: function(index, a1, a2, a3, a4, a5, a6, a7) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6, a7)
@@ -5283,7 +5320,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Cc: function(index, a1, a2, a3, a4, a5, a6) {
+            zc: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -5313,7 +5350,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Nb: function(index, a1, a2, a3, a4, a5) {
+            Jb: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -5323,7 +5360,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ea: function(index, a1) {
+            Da: function(index, a1) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1)
@@ -5333,7 +5370,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            fc: function(index, a1, a2) {
+            Ac: function(index, a1, a2) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2)
@@ -5343,7 +5380,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Hb: function(index, a1, a2, a3) {
+            Kb: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3)
@@ -5353,7 +5390,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            ob: function(index, a1, a2, a3, a4, a5) {
+            pb: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -5363,7 +5400,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Hd: function(index, a1, a2, a3, a4, a5) {
+            Od: function(index, a1, a2, a3, a4, a5) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5)
@@ -5373,7 +5410,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ld: function(index, a1, a2, a3) {
+            Qd: function(index, a1, a2, a3) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3)
@@ -5383,7 +5420,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            rg: function(index, a1, a2) {
+            pg: function(index, a1, a2) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2)
@@ -5393,7 +5430,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            Ud: function(index, a1, a2, a3, a4) {
+            Yd: function(index, a1, a2, a3, a4) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4)
@@ -5403,7 +5440,7 @@ var DuckDB = (() => {
                     _setThrew(1, 0)
                 }
             },
-            hh: function(index, a1, a2, a3, a4, a5, a6) {
+            Eg: function(index, a1, a2, a3, a4, a5, a6) {
                 var sp = stackSave();
                 try {
                     getWasmTableEntry(index)(a1, a2, a3, a4, a5, a6)
@@ -5417,22 +5454,22 @@ var DuckDB = (() => {
                 type >>>= 0;
                 return type
             },
-            yf: function(buffer, size) {
+            Sf: function(buffer, size) {
                 buffer >>>= 0;
                 size >>>= 0;
                 return randomFill(HEAPU8.subarray(buffer >>> 0, buffer + size >>> 0))
             },
-            Ve: _sched_getcpu
+            Zd: () => 0
         };
 
         function applySignatureConversions(wasmExports) {
             wasmExports = Object.assign({}, wasmExports);
             var makeWrapper_pp = f => a0 => f(a0) >>> 0;
-            wasmExports["mi"] = makeWrapper_pp(wasmExports["mi"]);
-            wasmExports["oi"] = (f => (a0, a1) => f(a0, a1) >>> 0)(wasmExports["oi"]);
-            wasmExports["ti"] = makeWrapper_pp(wasmExports["ti"]);
-            wasmExports["ui"] = (f => () => f() >>> 0)(wasmExports["ui"]);
-            wasmExports["yi"] = makeWrapper_pp(wasmExports["yi"]);
+            wasmExports["xi"] = makeWrapper_pp(wasmExports["xi"]);
+            wasmExports["zi"] = (f => (a0, a1) => f(a0, a1) >>> 0)(wasmExports["zi"]);
+            wasmExports["Ei"] = makeWrapper_pp(wasmExports["Ei"]);
+            wasmExports["Fi"] = (f => () => f() >>> 0)(wasmExports["Fi"]);
+            wasmExports["Ji"] = makeWrapper_pp(wasmExports["Ji"]);
             return wasmExports
         }
 
@@ -5485,9 +5522,4 @@ var DuckDB = (() => {
         return Module
     }
 })();
-if (typeof exports === "object" && typeof module === "object") {
-    module.exports = DuckDB;
-    module.exports.default = DuckDB
-} else if (typeof define === "function" && define["amd"]) define([], () => DuckDB);
-
 export default DuckDB;

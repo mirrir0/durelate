@@ -20,8 +20,10 @@
   },
   "rules": [
     { "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false },
-    // PGlite's filesystem bundle (the initdb template) ships as an opaque blob.
-    { "type": "Data", "globs": ["**/*.data"], "fallthrough": false }
+    // PGlite's filesystem bundle (the initdb template) and DuckDB's blank
+    // database ship as opaque blobs.
+    { "type": "Data", "globs": ["**/*.data"], "fallthrough": false },
+
 
   ],
   "durable_objects": {
