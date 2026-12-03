@@ -1,0 +1,52 @@
+diff --git a/lib/include/duckdb/web/extension_provider.h b/lib/include/duckdb/web/extension_provider.h
+index f8c00d0..9774ad5 100644
+--- a/lib/include/duckdb/web/extension_provider.h
++++ b/lib/include/duckdb/web/extension_provider.h
+@@ -17,12 +17,13 @@ class WasmExtensionProvider : public ExternalExtensionProvider {
+    public:
+     string GetName() const override;
+     bool SupportsExternalExtensions() const override;
+-    bool UsesExtensionDirectory() const override;
+     unique_ptr<ExtensionInstallInfo> Install(DatabaseInstance &db, FileSystem &fs, const string &local_path,
+                                              const string &extension, ExtensionInstallOptions &options,
+                                              optional_ptr<ClientContext> context) override;
++    // Not an override: DuckDB 2.0 moved first-load out of ExternalExtensionProvider
++    // and into the installer. Kept because this provider still owns the decision.
+     bool TryInitialLoad(DatabaseInstance &db, FileSystem &fs, const string &extension, const string &repository_name,
+-                        bool core_only, ExtensionInitResult &result, string &error) override;
++                        bool core_only, ExtensionInitResult &result, string &error);
+     void *OpenLibrary(const string &filename, const string &filebase) override;
+     void *TryLoadFunction(void *library, const string &function_name) override;
+     string GetLibraryError() override;
+diff --git a/lib/src/extension_provider.cc b/lib/src/extension_provider.cc
+index 2f809a6..0869dee 100644
+--- a/lib/src/extension_provider.cc
++++ b/lib/src/extension_provider.cc
+@@ -115,7 +115,6 @@ string WasmExtensionProvider::GetName() const { return "wasm"; }
+ 
+ bool WasmExtensionProvider::SupportsExternalExtensions() const { return true; }
+ 
+-bool WasmExtensionProvider::UsesExtensionDirectory() const { return false; }
+ 
+ unique_ptr<ExtensionInstallInfo> WasmExtensionProvider::Install(DatabaseInstance& db, FileSystem& fs,
+                                                                 const string& local_path, const string& extension,
+diff --git a/lib/src/webdb.cc b/lib/src/webdb.cc
+index 2b7853b..cc749bc 100644
+--- a/lib/src/webdb.cc
++++ b/lib/src/webdb.cc
+@@ -1169,8 +1169,13 @@ web::Status WebDB::OpenWithConfig(WebDBConfig config) {
+             db_config.SetOptionByName("secret_directory", duckdb::Value(home + "/.duckdb/stored_secrets"));
+         }
+         db_config.options.custom_user_agent = config_->custom_user_agent;
+-        // FIXME: use_direct_io is no longer a database-wide option in DuckDB v2.0 (now ATTACH ... (IO_MODE)),
+-        // config_->use_direct_io is currently ignored
++        // DuckDB v2.0 moved `use_direct_io` out of the database-wide config and into the ATTACH options, which
++        // reach the main database through `main_database_options`. Without this the page buffer keeps the header
++        // block: a checkpoint writes the data blocks and not the header, so a restored snapshot opens as an empty
++        // database. That is the difference between a snapshot and a pile of blocks.
++        if (config_->use_direct_io) {
++            db_config.options.main_database_options["io_mode"] = duckdb::Value("DIRECT_IO");
++        }
+         auto db = make_shared_ptr<duckdb::DuckDB>(config_->path, &db_config);
+ #ifndef WASM_LOADABLE_EXTENSIONS
+         duckdb_web_parquet_init(db.get());

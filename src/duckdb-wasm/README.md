@@ -1,7 +1,7 @@
 # DuckDB, built for a Worker
 
-`duckdb-mvp.wasm` is DuckDB's C API for the web (`lib/` in duckdb-wasm),
-compiled by `scripts/duckdb-build.sh` from the sources below. `duckdb-mvp.js` is
+`duckdb-base.wasm` is DuckDB's C API for the web (`lib/` in duckdb-wasm),
+compiled by `scripts/duckdb-build.sh` from the sources below. `duckdb-base.js` is
 emscripten's glue for it, with upstream's CommonJS/AMD tail replaced by
 `export default DuckDB;` so it can be imported as an ES module. Upstream emits a
 script that assigns a global and then sets `module.exports`, and the latter
@@ -10,19 +10,38 @@ has only a getter`) — the module namespace is not writable.
 
 | | |
 |---|---|
-| duckdb-wasm | `v1.33.0` (`fa1d47b38ed0821cecab0bdc331c48abd0f2cc65`) |
-| duckdb | `d1dc88f950d456d72493df452dabdcd13aa413dd` |
-| emscripten | `6.0.13` (upstream CI pins `6.0.9`) |
-| mode | `relsize` / `mvp` — `-Oz`, single-threaded, JS exceptions, `FILESYSTEM=0` |
-| size | 26.5 MB raw, 6.28 MB gzipped (npm's `duckdb-mvp.wasm` is 41.3 MB / 9.26 MB) |
-| extensions | `json`, `parquet`, `autocomplete`, `core_functions` |
-| seed | `seed.data` — a blank database written by DuckDB 1.4.1 (storage v0.10.2), 12 KB |
+| duckdb-wasm | `main` (`8963e7ae68274b5b9c184e8ff54ad47401a1db5c`) — no release ships 2.x, `v1.33.0` is the last tag |
+| duckdb | **`v2.0.1`** LTS (Cyanoptera), `8d78114e90a53823803660bf821f6073ac87da8c` |
+| nanoarrow | `6c2b508c2bc3d1fa94f5656788265890bb2c9ea2` (upstream, via DuckDB's adapter) |
+| emscripten | `6.0.13` |
+| mode | `relsize` / `base` — `-Oz`, single-threaded, **wasm_eh**, `FILESYSTEM=0` |
+| size | 26 MB raw, 6.2 MB gzipped |
+| extensions | `json`, `parquet`, `autocomplete`, `nanoarrow`, `core_functions` |
+| seed | `seed.data` — a blank database written by DuckDB 1.4.1, 12 KB, upgraded on first write |
+
+`wasm_mvp` was **discontinued in 2.0.1**: core extensions are no longer built for
+it. `base` is `wasm_eh`, which workerd supports, and it is the only slim platform
+left — `threads` needs shared memory a Worker does not have.
+
+Unlike the 1.4 build, the extensions above are **linked**, not built and left
+aside. A Worker cannot load an extension at runtime, so an extension that is not
+linked is an extension that does not exist; that is why `read_json` and
+`read_parquet` work here and did not in 1.4.
+
+Two patches to duckdb-wasm's `lib/` are all 2.0.1 needs
+(`patches/duckdb/0012-duckdb-2.0-lib-port.patch`): drop the
+`UsesExtensionDirectory` override DuckDB removed, and map `useDirectIO` onto
+`io_mode DIRECT_IO`, which 2.0 moved from a database-wide option to an ATTACH
+option. DuckDB **core** needs no patches at all — the whole emscripten patch set
+the 1.4 build needed is in `patches/duckdb/obsolete-1.4/`.
 
 `seed.data` exists because DuckDB's wasm build cannot create a file: it has no
 emscripten filesystem behind it (`FILESYSTEM=0`), so a database path that does
 not exist fails to open rather than being initialised. Every new graph starts
-from a copy of that blank database, and `scripts/duckdb-build.sh` regenerates it
-with `python3 -m pip install duckdb==1.4.1`:
+from a copy of that blank database, and it is still the 1.4.1 one: 2.0.1 reads it
+and upgrades it on the first write, which the snapshot tests cover. Regenerating
+it against 2.0.1 is worth doing when there is a way to write a file from inside
+the module — `scripts/duckdb-build.sh` used to do it outside with:
 
 ```python
 import duckdb

@@ -54,7 +54,7 @@ import type {
 export const DUCKDB: EngineDescriptor = {
   kind: "duckdb",
   dialect: "duckdb",
-  version: "duckdb 1.4.1 (wasm)",
+  version: "duckdb 2.0.1 (wasm)",
   snapshotFormat: "DUCKDB1",
   // DuckDB has real transactions, and the connection stays open between
   // requests, so `BEGIN` … `COMMIT` across two HTTP calls works.
@@ -530,8 +530,12 @@ export class DuckdbEngine implements GraphEngine {
     // Without `READ_ONLY` DuckDB opens the attached file for writing, and the
     // writes land in this host's map like any other file's — which is what
     // `flush` then hands back to the graph that owns it.
+    // `io_mode DIRECT_IO` per attachment, not just for the main database: DuckDB
+    // 2.0 made direct IO an ATTACH option, so an attached database otherwise
+    // buffers its writes in a page cache that `flush` cannot read back.
+    const attachOptions = [readOnly ? "READ_ONLY" : "", "io_mode DIRECT_IO"].filter(Boolean).join(", ");
     const attached = await this.#run(
-      `ATTACH '${path}' AS ${quoteIdent(alias)}${readOnly ? " (READ_ONLY)" : ""}`,
+      `ATTACH '${path}' AS ${quoteIdent(alias)} (${attachOptions})`,
       null,
     );
     if (attached.error) {

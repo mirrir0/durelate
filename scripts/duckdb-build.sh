@@ -15,8 +15,7 @@
 # `.wasm` plus emscripten's glue, instantiated with `wasmBinary` handed over
 # directly: no fetch, no worker, no Node branches.
 #
-# Requirements: emcc on PATH (the upstream CI image pins emsdk 6.0.9; this was
-# built with 6.0.13), cmake, ninja, ccache, js-beautify.
+# Requirements: emcc on PATH (this was built with 6.0.13), cmake, ninja, ccache.
 #
 # Usage: bash scripts/duckdb-build.sh [--dir DIR] [--mode relsize|relperf] [--sync]
 #   --sync   copy the built artifacts into src/duckdb-wasm/ afterwards
@@ -36,19 +35,32 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Pinned to a release, because the C API this binds to is not a stable contract:
-# it is whatever lib/ happened to export at the commit we built. `main` is not
-# buildable at the moment — its duckdb submodule is a 2.0 development snapshot
-# whose C++ API has moved past the nanoarrow extension pinned beside it.
+# Pinned to a commit rather than a tag, because there is no duckdb-wasm release
+# that ships DuckDB 2.x: v1.33.0 is the last tag and it pins DuckDB 1.4.3. This
+# commit of `main` pins the DuckDB 2.0.1 LTS release, which is what we want.
+#
+# 2.0.1 discontinued the `wasm_mvp` platform, so `base` (wasm_eh) is the only
+# slim build left — see the 2.0.1 release notes. That is the module we ship.
 DUCKDB_WASM_REPO=https://github.com/duckdb/duckdb-wasm
-DUCKDB_WASM_TAG=v1.33.0
-DUCKDB_WASM_COMMIT=fa1d47b38ed0821cecab0bdc331c48abd0f2cc65
-DUCKDB_COMMIT=d1dc88f950d456d72493df452dabdcd13aa413dd
+DUCKDB_WASM_TAG=main
+DUCKDB_WASM_COMMIT=8963e7ae68274b5b9c184e8ff54ad47401a1db5c
+DUCKDB_VERSION=v2.0.1
+# The adapter repo (duckdb-nanoarrow) is a CMake shim, not a fork of the
+# library; its own pin is patched to upstream nanoarrow's head by
+# patches/duckdb/0013-nanoarrow-current-upstream.patch.
+NANOARROW_COMMIT=6c2b508c2bc3d1fa94f5656788265890bb2c9ea2
 
 if [[ ! -d "$DIR/.git" ]]; then
   echo "== clone $DUCKDB_WASM_REPO =="
   mkdir -p "$(dirname "$DIR")"
   git clone --depth 1 --branch "$DUCKDB_WASM_TAG" "$DUCKDB_WASM_REPO" "$DIR"
+fi
+
+# The commit, not the branch: `main` moves, and a build that silently follows it
+# is a build nobody can reproduce.
+if [[ -n "${DUCKDB_WASM_COMMIT:-}" ]]; then
+  git -C "$DIR" fetch --depth 1 -q origin "$DUCKDB_WASM_COMMIT"
+  git -C "$DIR" checkout -q "$DUCKDB_WASM_COMMIT"
 fi
 
 cd "$DIR"
@@ -58,32 +70,50 @@ cd "$DIR"
 # DuckDB's Arrow support goes through its own C data interface — and gtest,
 # gflags and the benchmark suite are for the native library's tests.
 echo "== submodules =="
-git submodule update --init --depth 1 submodules/duckdb submodules/rapidjson submodules/benchmark
+git submodule update --init --depth 1 submodules/duckdb submodules/duckdb-nanoarrow \
+  submodules/rapidjson submodules/spdlog submodules/benchmark
 
-# `mvp` rather than `eh`: the wasm-EH build needs WebAssembly exception
-# handling, and this module only has to run on one host, where JS-based
-# exceptions (-sDISABLE_EXCEPTION_CATCHING=0) are the well-trodden path.
+# The two patches that make this tree build DuckDB 2.0.1 and ship it in a
+# Worker. They are the whole set: 2.0.1 needs no changes to DuckDB core, unlike
+# 1.4 (see patches/duckdb/obsolete-1.4/ for what that cost).
+for patch in "$ROOT"/patches/duckdb/00*.patch; do
+  echo "== apply $(basename "$patch") =="
+  git apply --whitespace=nowarn "$patch" 2>/dev/null || {
+    echo "  (already applied or conflicts: $patch)" >&2
+  }
+done
+git -C submodules/duckdb-nanoarrow apply --whitespace=nowarn \
+  "$ROOT"/patches/duckdb/0013-nanoarrow-current-upstream.patch 2>/dev/null || true
+
+# `base` (wasm_eh) rather than `threads`: a Worker has no shared memory and no
+# threads, and 2.0.1 discontinued the `mvp` platform outright, so wasm_eh is the
+# only slim build left. It needs WebAssembly exception handling, which workerd
+# has.
 #
 # `relsize` links with -DWASM_MIN_SIZE=1, which is the difference between a
 # module that fits a Worker script and one that does not.
 #
 # CMAKE_POLICY_VERSION_MINIMUM is for rapidjson, whose CMakeLists predates
 # cmake_minimum_required(3.5) and which CMake 4 refuses to configure otherwise.
-echo "== build ($MODE/mvp) =="
+echo "== build ($MODE/base) =="
+# OVERRIDE_GIT_DESCRIBE is what makes `SELECT version()` answer v2.0.1: the
+# version comes from git describe, and a shallow checkout of a commit does not
+# describe as the tag it is.
 CMAKE_POLICY_VERSION_MINIMUM=3.5 GEN=ninja CORES="${CORES:-$(sysctl -n hw.ncpu)}" \
-  ./scripts/wasm_build_lib.sh "$MODE" mvp
+  OVERRIDE_GIT_DESCRIBE="$DUCKDB_VERSION" \
+  ./scripts/wasm_build_lib.sh "$MODE" base
 
 BUNDLE="$DIR/packages/duckdb-wasm/src/bindings"
-ls -l "$BUNDLE/duckdb-mvp.wasm" "$BUNDLE/duckdb-mvp.js"
-shasum -a 256 "$BUNDLE/duckdb-mvp.wasm" "$BUNDLE/duckdb-mvp.js"
+ls -l "$BUNDLE/duckdb-base.wasm" "$BUNDLE/duckdb-base.js"
+shasum -a 256 "$BUNDLE/duckdb-base.wasm" "$BUNDLE/duckdb-base.js"
 
 if [[ "$SYNC" == yes ]]; then
   DEST="$ROOT/src/duckdb-wasm"
   mkdir -p "$DEST"
-  cp "$BUNDLE/duckdb-mvp.wasm" "$DEST/duckdb-mvp.wasm"
+  cp "$BUNDLE/duckdb-base.wasm" "$DEST/duckdb-base.wasm"
   # Upstream's glue assigns a global and then sets `module.exports`, which throws
   # under a bundler: the module namespace is not writable. Import it instead.
-  python3 - "$BUNDLE/duckdb-mvp.js" "$DEST/duckdb-mvp.js" <<'EOF_PATCH'
+  python3 - "$BUNDLE/duckdb-base.js" "$DEST/duckdb-base.js" <<'EOF_PATCH'
 import sys
 src = open(sys.argv[1]).read()
 tail = '''if (typeof exports === "object" && typeof module === "object") {
@@ -112,6 +142,7 @@ cat <<EOF
 
 Provenance for src/duckdb-wasm/README.md:
   duckdb-wasm  $DUCKDB_WASM_COMMIT ($DUCKDB_WASM_TAG)
-  duckdb       $DUCKDB_COMMIT
-  mode         $MODE/mvp (single-threaded, JS exceptions, FILESYSTEM=0)
+  duckdb       $DUCKDB_VERSION
+  nanoarrow    $NANOARROW_COMMIT (upstream, via the duckdb-nanoarrow adapter)
+  mode         $MODE/base (wasm_eh; wasm_mvp was discontinued in 2.0.1)
 EOF

@@ -1,7 +1,7 @@
 /**
  * The emscripten glue for the vendored DuckDB module.
  *
- * `duckdb-mvp.js` is upstream's generated glue with one line appended
+ * `duckdb-base.js` is upstream's generated glue with one line appended
  * (`export default DuckDB;`) — see `README.md`. Only the parts this repo calls
  * are typed here; the module object is emscripten's, so the rest is reachable
  * and untyped rather than declared and wrong.

@@ -294,7 +294,7 @@ Its snapshot format is `SQLITE1`, a structured dump of DDL plus rows read from
 
 ### `duckdb` — relational, and a second database can be mounted
 
-DuckDB 1.4.1 compiled to wasm. It is the only engine here that is also a
+DuckDB 2.0.1 LTS compiled to wasm. It is the only engine here that is also a
 *federation* engine: it can mount another database's file and join across both
 in one statement, which is how two durelate databases read and write each other.
 
@@ -439,7 +439,7 @@ analytics database, joined in one statement and written back to both.
 | link a live peer | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
 | fold | checkpoint + slot reclaim | `CHECKPOINT` | nothing | `CHECKPOINT` |
 | schema shape | `graph` | `relational` | `relational` | `relational` |
-| bundle | 3.1 MB gzipped | ~7 MB compressed | none | 6.3 MB gzipped |
+| bundle | 3.1 MB gzipped | ~7 MB compressed | none | 6.2 MB gzipped |
 | cold boot | ~200 ms | 1–4 s | instant | ~150 ms |
 
 `docs/ENGINES.md` documents the contract (`src/engines/types.ts`), the capability

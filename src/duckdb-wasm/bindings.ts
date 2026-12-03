@@ -33,10 +33,10 @@
  */
 
 import { signS3Request, s3Url, type S3Credentials } from "./sigv4.ts";
-import createDuckDB from "./duckdb-mvp.js";
-import wasmModule from "./duckdb-mvp.wasm";
+import createDuckDB from "./duckdb-base.js";
+import wasmModule from "./duckdb-base.wasm";
 import seedDatabase from "./seed.data";
-import type { DuckDBWasmModule } from "./duckdb-mvp.js";
+import type { DuckDBWasmModule } from "./duckdb-base.js";
 
 /** `WASMResponse` from `lib/include/duckdb/web/utils/wasm_response.h`. */
 const RESPONSE_BYTES = 3 * 8;
@@ -83,7 +83,7 @@ function installLocation(): void {
   if (scope.location?.href) return;
   try {
     Object.defineProperty(globalThis, "location", {
-      value: { href: "file:///duckdb/duckdb-mvp.js" },
+      value: { href: "file:///duckdb/duckdb-base.js" },
       configurable: true,
       writable: true,
     });

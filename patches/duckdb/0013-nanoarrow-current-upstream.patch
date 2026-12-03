@@ -1,0 +1,27 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index cbbeee3..91af235 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -6,10 +6,19 @@ set(TARGET_NAME nanoarrow)
+ 
+ set(NANOARROW_IPC ON)
+ set(NANOARROW_NAMESPACE "DuckDBExt${TARGET_NAME}")
+-# nanoarrow main with IPC body compression (#935), move to a release tag once one ships it
++# Upstream nanoarrow at its current head, not the commit this adapter was
++# written against.
++#
++# The pin was 6657945, waiting for IPC body compression (#935) to reach a
++# release. The 0.9.0 *release* still predates it — this adapter's own codecs call
++# ArrowIpcEncoderSetCompression and friends, which 0.9.0 does not have — so a tag
++# is not an option yet. Tracking main by commit keeps the library current while
++# keeping the build reproducible; a branch name would not.
++#
++# To move it: bump both lines, `shasum -a 256` the new tarball, rebuild.
+ fetchcontent_declare(nanoarrow
+-                     URL "https://github.com/apache/arrow-nanoarrow/archive/665794510011c07d4a6932b248608c2c02113796.zip"
+-                     URL_HASH SHA256=a81178c68929c74e97cff6b02f9a9f77fc656966ad7dbc4ae858cb45496d6b6f
++                     URL "https://github.com/apache/arrow-nanoarrow/archive/6c2b508c2bc3d1fa94f5656788265890bb2c9ea2.tar.gz"
++                     URL_HASH SHA256=9679aed07b964fe4797af6cd7e1283a2bb7d17f57882c6d692c4255b4c8d9edb
+ )
+ # nanoarrow compresses and decompresses itself with liblz4 and libzstd, from vcpkg in CI.
+ # Builds without vcpkg, such as DuckDB-Wasm, can opt out of the codecs: compressed IPC
