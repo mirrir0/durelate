@@ -1,0 +1,53 @@
+diff --git a/extension_config_wasm.cmake b/extension_config_wasm.cmake
+index b81ca73..462b2a3 100644
+--- a/extension_config_wasm.cmake
++++ b/extension_config_wasm.cmake
+@@ -1,5 +1,15 @@
+ ################################################################################
+-# DuckDB-Wasm extension base config
++# DuckDB-Wasm extension base config — durelate
++#
++# Trimmed from upstream: icu, tpcds and tpch are dropped because each is more
++# wasm in a module that competes with a Worker's script limit, and none of them
++# answers a question this host asks. json, parquet and autocomplete stay, and so
++# does nanoarrow, which is how the C API layer serialises results.
++#
++# Unlike the 1.33 config these are *linked*, not built and left aside: a Worker
++# cannot load an extension at runtime, so an extension that is not linked is an
++# extension that does not exist. That is why `read_json` and `read_parquet` work
++# here and did not before.
+ ################################################################################
+ #
+ 
+@@ -7,11 +17,26 @@ duckdb_extension_load(json)
+ duckdb_extension_load(parquet)
+ duckdb_extension_load(autocomplete)
+ 
+-duckdb_extension_load(icu)
+-duckdb_extension_load(tpcds)
+-duckdb_extension_load(tpch)
+-
+-# Arrow IPC reading and writing, linked statically into DuckDB-Wasm
++# Arrow IPC reading and writing, linked statically into DuckDB-Wasm.
++# Upstream apache/arrow-nanoarrow, not DuckDB's fork: the fork's only purpose
++# was to carry the C++ helpers, which upstream has.
+ duckdb_extension_load(nanoarrow
+                       SOURCE_DIR ${DUCKDB_NANOARROW_DIR}
+                       LINKED_LIBS "../../_deps/nanoarrow-build/lib*.a")
++
++# Quack, statically linked, client-only.
++#
++# Upstream's DUCKDB_QUACK_DIRECTORY builds a *loadable* side module, which a
++# Worker cannot load (DISABLE_EXTENSION_LOAD=1): an extension that is not linked
++# is an extension that does not exist here. So it goes in through the same
++# mechanism as nanoarrow.
++#
++# The source is patched to drop the server half: quack's server listens on a
++# socket, and a Worker has none. What remains is the client, which talks through
++# DuckDB's HTTPUtil — the abstraction duckdb-wasm replaces with a fetch-based
++# client — plus the storage extension that makes a remote table writable.
++# The variable has to come from the environment: this file is read by the DuckDB
++# sub-build, which does not inherit the outer project's cache.
++if(DEFINED ENV{DUCKDB_QUACK_DIR})
++  duckdb_extension_load(quack SOURCE_DIR $ENV{DUCKDB_QUACK_DIR})
++endif()

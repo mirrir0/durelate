@@ -1,3 +1,21 @@
+diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
+index 8b570d5..ba54bac 100644
+--- a/lib/CMakeLists.txt
++++ b/lib/CMakeLists.txt
+@@ -284,6 +284,13 @@ else()
+   target_link_libraries(duckdb_web_json duckdb duckdb_json)
+ endif()
+ 
++if(DEFINED ENV{DUCKDB_QUACK_DIR})
++  # Quack is linked into this build, so the C API layer registers it by hand the
++  # way json and parquet are registered: DuckDB's generated static loader only
++  # knows the extensions in STATICALLY_LINK_EXTENSIONS, which is core_functions.
++  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DDUCKDB_QUACK_EXTENSION")
++endif()
++
+ # ---------------------------------------------------------------------------
+ # Emscripten
+ 
 diff --git a/lib/include/duckdb/web/extension_provider.h b/lib/include/duckdb/web/extension_provider.h
 index f8c00d0..9774ad5 100644
 --- a/lib/include/duckdb/web/extension_provider.h
@@ -31,10 +49,20 @@ index 2f809a6..0869dee 100644
  unique_ptr<ExtensionInstallInfo> WasmExtensionProvider::Install(DatabaseInstance& db, FileSystem& fs,
                                                                  const string& local_path, const string& extension,
 diff --git a/lib/src/webdb.cc b/lib/src/webdb.cc
-index 2b7853b..cc749bc 100644
+index 2b7853b..0c6053d 100644
 --- a/lib/src/webdb.cc
 +++ b/lib/src/webdb.cc
-@@ -1169,8 +1169,13 @@ web::Status WebDB::OpenWithConfig(WebDBConfig config) {
+@@ -83,6 +83,9 @@
+ extern "C" int32_t duckdb_extension_core_functions_describe(duckdb_extension_descriptor* descriptor);
+ extern "C" int32_t duckdb_extension_nanoarrow_describe(duckdb_extension_descriptor* descriptor);
+ extern "C" int32_t duckdb_extension_httplib_describe(duckdb_extension_descriptor* descriptor);
++#if defined(DUCKDB_QUACK_EXTENSION)
++extern "C" void quack_duckdb_cpp_init(duckdb::ExtensionLoader& loader);
++#endif
+ 
+ namespace duckdb {
+ 
+@@ -1169,14 +1172,28 @@ web::Status WebDB::OpenWithConfig(WebDBConfig config) {
              db_config.SetOptionByName("secret_directory", duckdb::Value(home + "/.duckdb/stored_secrets"));
          }
          db_config.options.custom_user_agent = config_->custom_user_agent;
@@ -50,3 +78,18 @@ index 2b7853b..cc749bc 100644
          auto db = make_shared_ptr<duckdb::DuckDB>(config_->path, &db_config);
  #ifndef WASM_LOADABLE_EXTENSIONS
          duckdb_web_parquet_init(db.get());
+ #if defined(DUCKDB_JSON_EXTENSION)
+         duckdb_web_json_init(db.get());
+ #endif
++#if defined(DUCKDB_QUACK_EXTENSION)
++        {
++            // A statically linked extension is not loaded until something calls
++            // its entry point. The generated static loader does that for the
++            // extensions in STATICALLY_LINK_EXTENSIONS, which is core_functions.
++            duckdb::ExtensionLoader quack_loader(*db->instance, "quack");
++            quack_duckdb_cpp_init(quack_loader);
++        }
++#endif
+ #if defined(DUCKDB_TPCH_EXTENSION)
+         duckdb_web_tpch_init(db.get());
+ #endif

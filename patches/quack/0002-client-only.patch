@@ -1,0 +1,212 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0451034..a386b47 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -13,14 +13,9 @@ project(${TARGET_NAME})
+ # OpenSSL: the server can listen over HTTPS (httplib's SSLServer) and generates
+ # its own self-signed keys. Comes from vcpkg in CI (see vcpkg.json), like it
+ # does for httpfs.
+-if(MINGW)
+-  set(OPENSSL_USE_STATIC_LIBS TRUE)
+-endif()
+-find_package(OpenSSL REQUIRED)
+-include_directories(${OPENSSL_INCLUDE_DIR})
+-# Every TU must agree on this: it selects the duckdb_httplib_openssl namespace
+-# that quack_server.hpp uses
+-add_compile_definitions(CPPHTTPLIB_OPENSSL_SUPPORT)
++# durelate: the server half is excluded from this build, and OpenSSL exists only
++# for the server's TLS listener and its self-signed key generator. Without a
++# server there is nothing to sign or to serve.
+ 
+ include_directories(
+   src/include duckdb/third_party/httplib duckdb/extension/autocomplete/include
+@@ -31,9 +26,8 @@ add_subdirectory(src)
+ build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
+ build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
+ 
+-target_link_libraries(${EXTENSION_NAME} duckdb_mbedtls ${OPENSSL_LIBRARIES})
+-target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_mbedtls
+-                      ${OPENSSL_LIBRARIES})
++target_link_libraries(${EXTENSION_NAME} duckdb_mbedtls)
++target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_mbedtls)
+ 
+ # On macOS, httplib (with OpenSSL support) loads root certificates from the
+ # system keychain by default, which references CoreFoundation and Security
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 00c957a..155836e 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -2,15 +2,12 @@ add_subdirectory(storage)
+ 
+ add_library(
+   quack_library OBJECT
+-  quack_active_connections.cpp
+   quack_rebalancer_core.cpp
+   quack_rebalancer_sink.cpp
+   quack_fetch_collector.cpp
+-  quack_clear_cache.cpp
+   quack_client.cpp
+   quack_extension.cpp
+   quack_fetch_ahead.cpp
+-  quack_http_server.cpp
+   quack_log.cpp
+   quack_message.cpp
+   quack_random.cpp
+@@ -19,10 +16,7 @@ add_library(
+   quack_scan_from_client.cpp
+   quack_secret.cpp
+   quack_send_data.cpp
+-  quack_server.cpp
+   quack_settings.cpp
+-  quack_ssl_key_generator.cpp
+-  quack_start_stop.cpp
+   quack_storage.cpp
+   quack_uri.cpp
+   quack_cancel.cpp
+diff --git a/src/include/quack_client.hpp b/src/include/quack_client.hpp
+index 254cd2b..8c8879f 100644
+--- a/src/include/quack_client.hpp
++++ b/src/include/quack_client.hpp
+@@ -209,6 +209,7 @@ private:
+ 	bool teardown_request = false;
+ };
+ 
++#ifndef DUCKDB_WASM
+ //! HTTPS client that trusts exactly one server certificate, the one whose SHA-256 fingerprint the URI
+ //! pins (ssl_fingerprint), instead of the CA chain. Self-signed quack_serve certificates never verify
+ //! against a CA, so this is how a client authenticates such a server. Talks httplib+OpenSSL directly:
+@@ -230,5 +231,6 @@ private:
+ private:
+ 	unique_ptr<duckdb_httplib_openssl::Client> https_client;
+ };
++#endif  // !DUCKDB_WASM
+ 
+ } // namespace duckdb
+diff --git a/src/include/quack_server.hpp b/src/include/quack_server.hpp
+index e139d15..07b1471 100644
+--- a/src/include/quack_server.hpp
++++ b/src/include/quack_server.hpp
+@@ -212,6 +212,7 @@ private:
+ 	string server_hmac_key;
+ };
+ 
++#ifndef DUCKDB_WASM
+ class HttpQuackServer : public QuackServer {
+ public:
+ 	//! Listens over HTTPS when `uri_p.Ssl()`, using the PEM files given (both or neither); without them
+@@ -231,5 +232,6 @@ private:
+ 	mutex state_lock;
+ 	atomic<QuackServerState> server_state {QuackServerState::UNINITIALIZED};
+ };
++#endif  // !DUCKDB_WASM
+ 
+ } // namespace duckdb
+diff --git a/src/quack_client.cpp b/src/quack_client.cpp
+index b4e1adc..e496039 100644
+--- a/src/quack_client.cpp
++++ b/src/quack_client.cpp
+@@ -7,10 +7,12 @@
+ #include "duckdb/main/secret/secret_manager.hpp"
+ #include "duckdb/parallel/task_scheduler.hpp"
+ 
++#ifndef DUCKDB_WASM
+ #include <openssl/ssl.h>
+ #include <openssl/x509.h>
+ 
+ #include "quack_ssl_key_generator.hpp"
++#endif
+ 
+ #include "quack_client.hpp"
+ #include "quack_secret.hpp"
+@@ -210,6 +212,7 @@ unique_ptr<QuackMessage> HttpsQuackClient::RequestInternal(optional_ptr<ClientCo
+ 	return response_message;
+ }
+ 
++#ifndef DUCKDB_WASM
+ PinnedHttpsQuackClient::PinnedHttpsQuackClient(DatabaseInstance &db, const QuackUri &uri_p) : QuackClient(db, uri_p) {
+ 	D_ASSERT(uri.Ssl() && !uri.SslFingerprint().empty());
+ 	https_client = make_uniq<duckdb_httplib_openssl::Client>(uri.Http());
+@@ -298,15 +301,25 @@ unique_ptr<QuackMessage> PinnedHttpsQuackClient::RequestInternal(optional_ptr<Cl
+ 	return response_message;
+ }
+ 
++#endif  // !DUCKDB_WASM
++
+ unique_ptr<QuackClient> QuackClient::GetClient(DatabaseInstance &db, const QuackUri &uri) {
++#ifndef DUCKDB_WASM
+ 	if (uri.Ssl() && !uri.SslFingerprint().empty()) {
+ 		// pinned: our own TLS client, nothing from httpfs is involved
+ 		return make_uniq<PinnedHttpsQuackClient>(db, uri);
+ 	}
++#endif
++#ifdef DUCKDB_WASM
++	// The HTTP capability is not httpfs here: DuckDB-Wasm replaces it with its own
++	// implementation, registered as "httplib". It is what `HTTPUtil::Get` resolves
++	// to, and it is already loaded, so there is nothing to autoload.
++#else
+ 	ExtensionHelper::AutoLoadExtension(db, "httpfs");
+ 	if (!db.ExtensionIsLoaded("httpfs")) {
+ 		throw MissingExtensionException("The quack extension requires the httpfs extension to be loaded!");
+ 	}
++#endif
+ 
+ 	return make_uniq<HttpsQuackClient>(db, uri);
+ }
+diff --git a/src/quack_extension.cpp b/src/quack_extension.cpp
+index 23e1162..d878531 100644
+--- a/src/quack_extension.cpp
++++ b/src/quack_extension.cpp
+@@ -16,8 +16,6 @@
+ #include "storage/quack_optimizer.hpp"
+ 
+ #include "storage/quack_catalog.hpp"
+-#include "quack_active_connections.hpp"
+-#include "quack_clear_cache.hpp"
+ #include "quack_client.hpp"
+ #include "quack_extension.hpp"
+ #include "quack_log.hpp"
+@@ -26,7 +24,6 @@
+ #include "quack_scan_from_client.hpp"
+ #include "quack_secret.hpp"
+ #include "quack_cancel.hpp"
+-#include "quack_startstop.hpp"
+ #include "quack_storage.hpp"
+ #include "quack_uri.hpp"
+ 
+@@ -281,14 +278,8 @@ static void LoadInternal(ExtensionLoader &loader) {
+ 	loader.RegisterFunction(QuackScanFunction::GetFunction());
+ 	loader.RegisterFunction(QuackScanByNameFunction::GetFunction());
+ 	loader.RegisterFunction(QuackScanFromClientFunction::GetFunction());
+-	loader.RegisterFunction(QuackServeFunction::GetFunction());
+ 	loader.RegisterFunction(QuackCancelFunction::GetFunction());
+-	loader.RegisterFunction(QuackStopFunction::GetFunction());
+-	loader.RegisterFunction(QuackServerListFunction::GetFunction());
+-	loader.RegisterFunction(QuackGenerateKeysFunction::GetFunction());
+-	loader.RegisterFunction(QuackClearCacheFunction::GetFunction());
+ 	loader.RegisterFunction(GetQuackIdentifyFunction());
+-	loader.RegisterFunction(QuackActiveConnectionsFunction::GetFunction());
+ 
+ 	loader.RegisterFunction(QuackParseUriFunction::GetFunction());
+ 
+diff --git a/src/quack_storage.cpp b/src/quack_storage.cpp
+index 599fac2..57f89d4 100644
+--- a/src/quack_storage.cpp
++++ b/src/quack_storage.cpp
+@@ -24,6 +24,9 @@ QuackStorageExtensionInfo &QuackStorageExtensionInfo::GetState(const DatabaseIns
+ 	return *static_cast<QuackStorageExtensionInfo *>(ext->storage_info.get());
+ }
+ 
++#ifndef DUCKDB_WASM
++// The listener is a socket server, and wasm has no sockets. `quack_serve` is not
++// registered in this build, so nothing reaches this.
+ QuackServer &QuackStorageExtensionInfo::CreateServer(ClientContext &context, const QuackUri &listen_uri,
+                                                      const string &token, const string &ssl_cert_file,
+                                                      const string &ssl_key_file) {
+@@ -39,6 +42,7 @@ QuackServer &QuackStorageExtensionInfo::CreateServer(ClientContext &context, con
+ 	servers.emplace(key, std::move(server));
+ 	return *servers[key];
+ }
++#endif  // !DUCKDB_WASM
+ 
+ vector<QuackStorageExtensionInfo::ServerSnapshot> QuackStorageExtensionInfo::ListServers() {
+ 	vector<ServerSnapshot> result;

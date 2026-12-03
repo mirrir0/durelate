@@ -107,6 +107,14 @@ BUNDLE="$DIR/packages/duckdb-wasm/src/bindings"
 ls -l "$BUNDLE/duckdb-base.wasm" "$BUNDLE/duckdb-base.js"
 shasum -a 256 "$BUNDLE/duckdb-base.wasm" "$BUNDLE/duckdb-base.js"
 
+# Quack is opt-in: point DUCKDB_QUACK_DIR at a patched duckdb-quack checkout (see
+# patches/quack/) and it is linked in. It does not load yet — see that README —
+# so the default build has none of it.
+if [[ -n "${DUCKDB_QUACK_DIR:-}" ]]; then
+  echo "== quack: $DUCKDB_QUACK_DIR =="
+  export DUCKDB_QUACK_DIR
+fi
+
 if [[ "$SYNC" == yes ]]; then
   DEST="$ROOT/src/duckdb-wasm"
   mkdir -p "$DEST"
