@@ -15,8 +15,7 @@
     "test": "bun run test:unit && bun run test:workerd && bun run test:blackbox",
     "test:unit": "bun test test/unit",
     "test:workerd": "vitest run --config vitest.config.ts",
-    "test:blackbox": "bun test --timeout 20000 test/blackbox",
-    "test:duckdb": "vitest run --config vitest.config.ts --exclude 'test/workerd/**/*.test.ts' --include 'test/workerd/duckdb.test.ts'"
+    "test:blackbox": "bun test --timeout 20000 test/blackbox"
   },
   "keywords": [],
   "author": "",
