@@ -781,6 +781,12 @@ takes Emscripten's Node path and reads `__dirname`, which does not exist there.
 `node scripts/quack-live.mjs` proves two deployed databases reading and writing
 each other.
 
+`docs/QUACK.md` is the plan for DuckDB's own client/server protocol, `quack`,
+which would make a remote table writable through a storage extension rather than
+by diffing it afterwards. It compiles into the module client-only and does not
+load yet; that document says what is left and what would make it stop being worth
+doing.
+
 ## Design notes
 
 Why the system is shaped the way it is. Each of these is a constraint that

@@ -1,6 +1,7 @@
 # Quack, client-only, for wasm
 
-Where this got to, and why it is a patch set rather than a feature.
+Where this got to, and why it is a patch set rather than a feature. The plan for
+finishing it is in [`docs/QUACK.md`](../../docs/QUACK.md).
 
 ## What quack is
 
