@@ -527,6 +527,65 @@ export const openapi = (origin: string) => ({
         responses: { "200": ok("flushed"), ...errors },
       },
     },
+    "/graphs/{id}/federate": {
+      post: {
+        summary: "Link a live peer database (owner)",
+        description:
+          "A link holds no bytes: before each statement the host asks the peer for the rows of the " +
+          "relations it mentions, and the peer answers from its own store. `engine` says which engine " +
+          "hosts the peer, because an object is only given the namespaces bound to its Worker. The " +
+          "token is the peer's own credential, held in memory for as long as the link lasts.",
+        security: [{ owner: [] }],
+        parameters: [idPath],
+        requestBody: jsonBody({
+          type: "object",
+          required: ["peer", "engine", "token"],
+          properties: {
+            peer: { type: "string", description: "the peer's database id" },
+            engine: { type: "string", enum: ["relate", "pglite", "sqlite", "duckdb"] },
+            token: { type: "string", description: "a credential for the peer" },
+            as: { type: "string", description: "the alias to link it under; defaults to the peer id" },
+            maxRows: { type: "integer", description: "rows one relation fetch may return" },
+          },
+        }),
+        responses: { "200": ok("linked alias"), ...errors },
+      },
+      get: {
+        summary: "The linked peers (owner)",
+        security: [{ owner: [] }],
+        parameters: [idPath],
+        responses: { "200": ok("links"), ...errors },
+      },
+    },
+    "/graphs/{id}/federate/{name}": {
+      delete: {
+        summary: "Unlink a peer (owner)",
+        security: [{ owner: [] }],
+        parameters: [idPath, { name: "name", in: "path", required: true, schema: { type: "string" } }],
+        responses: { "200": ok("unlinked"), ...errors },
+      },
+    },
+    "/graphs/{id}/federate/{name}/apply": {
+      post: {
+        summary: "Apply a statement to a linked peer, once per row (owner)",
+        description:
+          "A federated relation is a table the host loaded, not a file the engine owns, so a write " +
+          "cannot go through it. This sends the statement and the rows to the peer that owns them; " +
+          "the peer runs it once per row inside one transaction when its engine has one, and answers " +
+          "`atomic` to say whether it did.",
+        security: [{ owner: [] }],
+        parameters: [idPath, { name: "name", in: "path", required: true, schema: { type: "string" } }],
+        requestBody: jsonBody({
+          type: "object",
+          required: ["statement", "rows"],
+          properties: {
+            statement: { type: "string" },
+            rows: { type: "array", items: {}, description: "one parameter array (or object) per row" },
+          },
+        }),
+        responses: { "200": ok("applied / atomic"), ...errors },
+      },
+    },
     "/graphs/{id}/snapshots": {
       get: {
         summary: "Snapshot history (owner)",

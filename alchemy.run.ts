@@ -46,12 +46,20 @@ const engineWorker = (
   name: string,
   main: string,
   rules: Array<{ type: "CompiledWasm" | "Data" | "Text"; globs: string[] }>,
+  peers: Record<string, { className: string; scriptName: unknown }> = {},
 ) =>
   Cloudflare.Worker(name, {
     main,
     compatibility: { date: "2026-11-02" },
     rules,
-    env: { GRAPH: Cloudflare.DurableObject("Graph"), ...caps },
+    env: {
+      GRAPH: Cloudflare.DurableObject("Graph"),
+      // Peers this engine may reach across scripts. An object is given the
+      // namespaces bound to the Worker that hosts it and nothing else, so a
+      // database that federates has to be told which script hosts each engine.
+      ...peers,
+      ...caps,
+    },
   });
 
 export default Alchemy.Stack(
@@ -83,11 +91,22 @@ export default Alchemy.Stack(
 
     const sqlite = yield* engineWorker("Sqlite", "./src/workers/sqlite.ts", []);
 
-    // DuckDB ships its module plus the blank database it starts from.
-    const duckdb = yield* engineWorker("Duckdb", "./src/workers/duckdb.ts", [
-      { type: "CompiledWasm", globs: [`${process.cwd()}/src/**/*.wasm`] },
-      { type: "Data", globs: [`${process.cwd()}/src/**/*.data`] },
-    ]);
+    // DuckDB ships its module plus the blank database it starts from, and it is
+    // the one engine that joins across live peers — so it is also the one that
+    // needs the other engines' namespaces.
+    const duckdb = yield* engineWorker(
+      "Duckdb",
+      "./src/workers/duckdb.ts",
+      [
+        { type: "CompiledWasm", globs: [`${process.cwd()}/src/**/*.wasm`] },
+        { type: "Data", globs: [`${process.cwd()}/src/**/*.data`] },
+      ],
+      {
+        GRAPH_RELATE: { className: "Graph", scriptName: relate.workerName },
+        GRAPH_PGLITE: { className: "Graph", scriptName: pglite.workerName },
+        GRAPH_SQLITE: { className: "Graph", scriptName: sqlite.workerName },
+      },
+    );
 
     const api = yield* Cloudflare.Worker("Api", {
       main: "./src/worker.ts",

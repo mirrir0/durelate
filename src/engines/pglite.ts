@@ -31,6 +31,7 @@ import fsBundleData from "../pglite-wasm/pglite.data";
 import seedData from "../pglite-wasm/seed.data";
 import callback1 from "../pglite-wasm/callback-1.wasm";
 import callback2 from "../pglite-wasm/callback-2.wasm";
+import { relationTypeOf, transferable } from "../federation.ts";
 import { SqliteFilesystem, type PgliteStorage } from "./pglite-fs.ts";
 import { gunzip, gzip, restoreCluster, restoreFromStream, serializeCluster } from "./pglite-image.ts";
 import type {
@@ -39,8 +40,16 @@ import type {
   EngineResult,
   GraphEngine,
   QueryOptions,
+  RelationRows,
   SourceDocumentBase,
 } from "./types.ts";
+
+/** A quoted identifier, which `to_regclass` hands back unquoted. */
+const quoteIdent = (name: string): string =>
+  name
+    .split(".")
+    .map((part) => `"${part.replaceAll('"', '""')}"`)
+    .join(".");
 
 export const PGLITE: EngineDescriptor = {
   kind: "pglite",
@@ -53,6 +62,7 @@ export const PGLITE: EngineDescriptor = {
   restore: "restart",
   // Postgres could, with `ATTACH`-equivalent FDWs, but this build ships none.
   attach: false,
+  federate: false,
 };
 
 /** The trampolines `scripts/pglite-callbacks.mjs` precompiles. */
@@ -258,6 +268,37 @@ export class PgliteEngine implements GraphEngine {
 
   async storageBytes(): Promise<number> {
     return this.#fs.bytes();
+  }
+
+  /**
+   * A table's rows, for a peer that wants to join them.
+   *
+   * Postgres has one more thing to get right than SQLite: a table can live in a
+   * schema other than `public`, so the relation name is resolved the way a query
+   * would resolve it — through `to_regclass` — and the columns come from the
+   * catalog rather than from a guess.
+   */
+  async relation(name: string, options: { limit: number }): Promise<RelationRows> {
+    const limit = Math.max(1, Math.floor(options.limit));
+    const resolved = await this.#pg.query<{ name: string | null }>(`SELECT to_regclass($1)::text AS name`, [name]);
+    const table = resolved.rows[0]?.name ?? null;
+    if (!table) throw new Error(`postgres: no table named ${JSON.stringify(name)}`);
+    const [schema, tableName] = table.includes(".") ? table.split(".") : ["public", table];
+    const columns = await this.#pg.query<{ column_name: string; data_type: string }>(
+      `SELECT column_name, data_type FROM information_schema.columns
+        WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position`,
+      [schema, tableName],
+    );
+    const result = await this.#run(`SELECT * FROM ${quoteIdent(table)} LIMIT ${limit + 1}`, null);
+    if (result.error) throw new Error(result.error.message);
+    const names = columns.rows.map((column) => column.column_name);
+    const rows = result.rows.slice(0, limit).map((row) => names.map((column) => transferable(row[column])));
+    return {
+      name,
+      columns: columns.rows.map((column) => ({ name: column.column_name, type: relationTypeOf(column.data_type) })),
+      rows,
+      truncated: result.rows.length > limit,
+    };
   }
 
   async schema(options: { graph: string; counts: boolean }): Promise<SourceDocumentBase & Record<string, unknown>> {

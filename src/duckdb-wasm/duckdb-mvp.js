@@ -5521,7 +5521,4 @@ var DuckDB = (() => {
         return Module
     }
 })();
-if (typeof exports === "object" && typeof module === "object") {
-    module.exports = DuckDB;
-    module.exports.default = DuckDB
-} else if (typeof define === "function" && define["amd"]) define([], () => DuckDB);
+export default DuckDB;

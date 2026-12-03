@@ -23,7 +23,16 @@
  * is a substitute for a real read-only connection, and the engine says so.
  */
 
-import type { EngineDescriptor, EngineResult, EngineError, GraphEngine, QueryOptions, SourceDocumentBase } from "./types.ts";
+import { relationTypeOf, transferable } from "../federation.ts";
+import type {
+  EngineDescriptor,
+  EngineResult,
+  EngineError,
+  GraphEngine,
+  QueryOptions,
+  RelationRows,
+  SourceDocumentBase,
+} from "./types.ts";
 
 /** The subset of `ctx.storage.sql` this engine uses. */
 export interface SqlStorage {
@@ -72,6 +81,7 @@ export const SQLITE: EngineDescriptor = {
   // One store, no `ATTACH`: the object's own SQLite has no second database to
   // mount.
   attach: false,
+  federate: false,
 };
 
 const WRITE_KEYWORD =
@@ -349,6 +359,28 @@ export class SqliteEngine implements GraphEngine {
   }
 
   /** The tables this engine owns, excluding the host's own. */
+  /**
+   * A table's rows, for a peer that wants to join them.
+   *
+   * SQLite has no relation concept beyond its tables, so a table *is* the
+   * relation. Types come from `pragma_table_info`, which is where SQLite keeps
+   * the declared type it does not enforce.
+   */
+  async relation(name: string, options: { limit: number }): Promise<RelationRows> {
+    if (!this.#tables().includes(name)) throw new Error(`sqlite: no table named ${JSON.stringify(name)}`);
+    const limit = Math.max(1, Math.floor(options.limit));
+    const columns = this.#pragma(`pragma_table_info`, name).map((row) => ({
+      name: String(row.name),
+      type: relationTypeOf(row.type === null || row.type === undefined ? null : String(row.type)),
+    }));
+    const result = this.#run(`SELECT * FROM ${quoteIdent(name)} LIMIT ${limit + 1}`, []);
+    if (result.error) throw new Error(result.error.message);
+    const rows = result.rows
+      .slice(0, limit)
+      .map((row) => columns.map((column) => transferable(encodeValue(row[column.name]))));
+    return { name, columns, rows, truncated: result.rows.length > limit };
+  }
+
   #tables(): string[] {
     return this.#sql
       .exec(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)

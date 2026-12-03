@@ -29,6 +29,7 @@
 
 import { tableFromIPC } from "apache-arrow";
 import { DuckDB, DuckDBError } from "../duckdb-wasm/bindings.ts";
+import { columnsLiteral, duckdbTypeOf, encodeCsv, isLinkName, relationTypeOf, transferable } from "../federation.ts";
 import { hasWriteKeyword, splitStatements, type SqlStorage } from "./sqlite.ts";
 import type {
   EngineDescriptor,
@@ -36,6 +37,7 @@ import type {
   EngineResult,
   GraphEngine,
   QueryOptions,
+  RelationRows,
   SourceDocumentBase,
 } from "./types.ts";
 
@@ -52,6 +54,7 @@ export const DUCKDB: EngineDescriptor = {
   // instance, which is what PGlite cannot do.
   restore: "in-place",
   attach: true,
+  federate: true,
 };
 
 /** The name DuckDB opens the graph's own file under. Constant across graphs. */
@@ -234,6 +237,16 @@ export class DuckdbEngine implements GraphEngine {
   #seq = 0;
   /** Alias → the file it was mounted from, and whether it may be written. */
   #attached = new Map<string, { path: string; readOnly: boolean }>();
+  /**
+   * Aliases with an in-memory catalog attached for federation.
+   *
+   * Separate from {@link #attached} on purpose. A mount is a file — it has
+   * bytes, it can be written back, and it survives as a snapshot. A federated
+   * catalog is a schema this object created to hold rows it was handed, and it
+   * must never reach a snapshot or a fold: the peer owns the data.
+   */
+  #catalogs = new Set<string>();
+  #scratch = 0;
 
   private constructor(sql: SqlStorage) {
     this.#sql = sql;
@@ -340,7 +353,7 @@ export class DuckdbEngine implements GraphEngine {
     return parsed;
   }
 
-  async #run(statement: string, params: string | null): Promise<EngineResult> {
+  async #run(statement: string, params: string | null, options: { fold?: boolean } = {}): Promise<EngineResult> {
     const started = Date.now();
     try {
       const db = await this.#ensure();
@@ -351,7 +364,10 @@ export class DuckdbEngine implements GraphEngine {
       // path ends in an in-memory file image, and an object that is evicted
       // takes that image with it — so a write is folded here rather than left
       // to a budget that a restart does not respect.
-      if (hasWriteKeyword(statement)) this.#fold(db);
+      // A statement against a federated catalog writes to an in-memory database
+      // that no snapshot holds, so folding for it would checkpoint this graph's
+      // own file for nothing.
+      if (options.fold !== false && hasWriteKeyword(statement)) this.#fold(db);
       return {
         columns: decoded.columns,
         columnTypes: decoded.columnTypes,
@@ -560,6 +576,103 @@ export class DuckdbEngine implements GraphEngine {
     return [...this.#attached.keys()];
   }
 
+  // --- federation ----------------------------------------------------------
+
+  /**
+   * One relation's rows, for a peer that wants to join them.
+   *
+   * DuckDB's own tables are relations like any other engine's, so a graph can
+   * federate another DuckDB graph without a snapshot — which is the difference
+   * between this and `attach`.
+   */
+  async relation(name: string, options: { limit: number }): Promise<RelationRows> {
+    if (!isLinkName(name)) throw new Error(`duckdb: ${JSON.stringify(name)} is not a relation name`);
+    const limit = Math.max(1, Math.floor(options.limit));
+    const result = await this.#run(`SELECT * FROM ${quoteIdent(name)} LIMIT ${limit + 1}`, null, {
+      fold: false,
+    });
+    if (result.error) throw new Error(result.error.message);
+    const columns = result.columns.map((column, index) => ({
+      name: column,
+      type: relationTypeOf(result.columnTypes?.[index]),
+    }));
+    const rows = result.rows
+      .slice(0, limit)
+      .map((row) => columns.map((column) => transferable(row[column.name])));
+    return { name, columns, rows, truncated: result.rows.length > limit };
+  }
+
+  /**
+   * Attach an empty in-memory catalog named `alias`.
+   *
+   * `ATTACH ':memory:'` rather than a schema in this database: a schema would
+   * write to the graph's own file, so every federated statement would checkpoint
+   * a database that did not change. An attached in-memory catalog has a real
+   * catalog, so `alias.relation` resolves the way a caller expects, and it
+   * leaves no trace in the file at all.
+   */
+  async catalog(alias: string): Promise<void> {
+    const name = aliasFor(alias);
+    if (this.#catalogs.has(name)) return;
+    const result = await this.#run(`ATTACH ':memory:' AS ${quoteIdent(name)}`, null, { fold: false });
+    if (result.error) throw new Error(result.error.message);
+    this.#catalogs.add(name);
+  }
+
+  /**
+   * Replace `alias`.`relation` with the rows the host fetched.
+   *
+   * The rows go in through a file the host holds, not through SQL text: values
+   * that came from another database must not become statements here.
+   */
+  async load(alias: string, relation: RelationRows): Promise<void> {
+    const name = aliasFor(alias);
+    if (!isLinkName(relation.name)) {
+      throw new Error(`duckdb: ${JSON.stringify(relation.name)} is not a relation name`);
+    }
+    await this.catalog(name);
+    // The table is declared from the peer's columns, then filled. Creating it
+    // with `AS SELECT` instead would make the CSV reader's dialect sniffer part
+    // of the contract — and a relation with no rows has nothing to sniff, so an
+    // empty peer would fail to load at all.
+    const definition = relation.columns
+      .map((column) => `${quoteIdent(column.name)} ${duckdbTypeOf(column.type)}`)
+      .join(", ");
+    const created = await this.#run(
+      `CREATE OR REPLACE TABLE ${quoteIdent(name)}.${quoteIdent(relation.name)} (${definition})`,
+      null,
+      { fold: false },
+    );
+    if (created.error) throw new Error(created.error.message);
+    if (relation.rows.length === 0) return;
+
+    const db = await this.#ensure();
+    this.#scratch += 1;
+    const path = `/federated/${name}.${this.#scratch}.csv`;
+    db.register(path, encodeCsv(relation));
+    try {
+      const inserted = await this.#run(
+        `INSERT INTO ${quoteIdent(name)}.${quoteIdent(relation.name)} ` +
+          `SELECT * FROM read_csv('${path}', columns=${columnsLiteral(relation.columns)}, ` +
+          `nullstr='\\N', header=false, delim=',', quote='"')`,
+        null,
+        { fold: false },
+      );
+      if (inserted.error) throw new Error(inserted.error.message);
+    } finally {
+      db.forget(path);
+    }
+  }
+
+  /** Drop a federated catalog and everything loaded into it. */
+  async unload(alias: string): Promise<void> {
+    const name = aliasFor(alias);
+    if (!this.#catalogs.has(name)) return;
+    const result = await this.#run(`DETACH ${quoteIdent(name)}`, null, { fold: false });
+    this.#catalogs.delete(name);
+    if (result.error) throw new Error(result.error.message);
+  }
+
   // --- schema --------------------------------------------------------------
 
   async schema(options: { graph: string; counts: boolean }): Promise<SourceDocumentBase & Record<string, unknown>> {
@@ -635,6 +748,7 @@ export class DuckdbEngine implements GraphEngine {
   async close(): Promise<void> {
     this.#txs.clear();
     this.#attached.clear();
+    this.#catalogs.clear();
     this.#db?.close();
     this.#db = undefined;
   }

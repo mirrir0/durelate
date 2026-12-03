@@ -289,6 +289,36 @@ async function route(
         return fail(405, Codes.methodNotAllowed, "method not allowed");
       }
 
+      case "federate": {
+        // A live link, not a mount: nothing is copied, so there is no snapshot
+        // and no write-back. The body carries the *peer's* credential, which the
+        // object holds in memory for as long as the link lasts.
+        if (segments.length === 3) {
+          if (method === "POST" || method === "GET") {
+            return forward(env, id, "/federate", {
+              method,
+              headers: { ...authHeader(request), "content-type": "application/json" },
+              ...(method === "POST" ? { body: await request.text() } : {}),
+            });
+          }
+          return fail(405, Codes.methodNotAllowed, "method not allowed");
+        }
+        if (segments.length === 4 && method === "DELETE") {
+          return forward(env, id, `/federate/${encodeURIComponent(segments[3]!)}`, {
+            method: "DELETE",
+            headers: authHeader(request),
+          });
+        }
+        if (segments.length === 5 && segments[4] === "apply" && method === "POST") {
+          return forward(env, id, `/federate/${encodeURIComponent(segments[3]!)}/apply`, {
+            method: "POST",
+            headers: { ...authHeader(request), "content-type": "application/json" },
+            body: await request.text(),
+          });
+        }
+        return fail(405, Codes.methodNotAllowed, "method not allowed");
+      }
+
       case "tokens": {
         if (segments.length === 3) {
           if (method === "POST" || method === "GET") {
@@ -1039,6 +1069,10 @@ const service = (origin: string) => ({
     "GET    /graphs/:id/attach           the mounted peers",
     "DELETE /graphs/:id/attach/:name     unmount one",
     "POST   /graphs/:id/attach/:name/flush  write an attachment back to its owner",
+    "POST   /graphs/:id/federate         link a live peer database (read its rows, write to it)",
+    "GET    /graphs/:id/federate         the linked peers",
+    "DELETE /graphs/:id/federate/:name   unlink one",
+    "POST   /graphs/:id/federate/:name/apply  apply a statement once per row on the peer",
     "GET    /graphs/:id/events           control-plane events",
     "POST   /graphs/:id/checkpoint       fold the WAL",
     "POST   /graphs/:id/export           snapshot to D1 + R2",

@@ -30,6 +30,14 @@ import { capsFromEnv, effectiveCaps, envelopeBytesViolation, envelopeViolation }
 import type { Env } from "./env.ts";
 import { openEngine } from "./engines/index.ts";
 import {
+  FederationError,
+  HOP_HEADER,
+  isLinkName,
+  namespaceFor,
+  referencedRelations,
+  type Link,
+} from "./federation.ts";
+import {
   DEFAULT_ENGINE,
   isEngineKind,
   type EngineKind,
@@ -81,6 +89,18 @@ const TX_MAX_OPEN = 32;
 /** The budget an introspection statement gets. They are reads; they are cheap. */
 const SCHEMA_TIMEOUT_MS = 5_000;
 
+/**
+ * How long one peer call may take.
+ *
+ * A federated read runs while this object holds its own queue, so a peer that
+ * does not answer is a database that stops answering. The timeout is what makes
+ * that a failed statement instead of a wedged object.
+ */
+const LINK_TIMEOUT_MS = 10_000;
+
+/** The default row cap for one federated relation fetch. */
+const LINK_MAX_ROWS = 10_000;
+
 type Mode = "read" | "read_write";
 
 interface DataToken {
@@ -124,6 +144,12 @@ export class Graph extends DurableObject<Env> {
    * that stops a write-back from overwriting someone else's work.
    */
   #mounts = new Map<string, { peer: string; base: string; writable: boolean }>();
+  /**
+   * Live peers, by alias. Also in memory, and for a stronger reason than a
+   * mount: a link holds the peer's credential and is only meaningful while the
+   * peer is reachable. Nothing about it is written down.
+   */
+  #links = new Map<string, Link>();
   #txSeq = 0;
   #schemaReady = false;
 
@@ -222,6 +248,10 @@ export class Graph extends DurableObject<Env> {
         tokens: await this.#tokenCount(),
         transactions: this.#txs.size,
         audit_entries: auditCount(this.ctx.storage.sql),
+        // What the presented credential may do. A peer that links this graph
+        // has to know before it tries to write: finding out from a failed
+        // statement, halfway through a batch, is the wrong place to learn it.
+        writable: principal.kind === "owner" || principal.mode === "read_write",
       });
     }
 
@@ -301,6 +331,39 @@ export class Graph extends DurableObject<Env> {
       return fail(405, Codes.methodNotAllowed, "method not allowed");
     }
 
+    if (path === "/federate") {
+      if (method === "POST") return await this.#link(request, principal);
+      if (method === "GET") {
+        return json({
+          id: this.#name,
+          links: [...this.#links.entries()].map(([alias, link]) => ({
+            alias,
+            peer: link.peer,
+            engine: link.engine,
+            max_rows: link.maxRows,
+            writable: link.writable,
+            reads: link.reads,
+          })),
+        });
+      }
+      return fail(405, Codes.methodNotAllowed, "method not allowed");
+    }
+
+    if (path.startsWith("/federate/")) {
+      const rest = path.slice("/federate/".length).split("/");
+      const alias = rest[0] ?? "";
+      if (rest.length === 1 && method === "DELETE") return await this.#unlink(alias, principal);
+      if (rest.length === 2 && rest[1] === "apply" && method === "POST") {
+        return await this.#apply(alias, request, principal);
+      }
+      return fail(405, Codes.methodNotAllowed, "method not allowed");
+    }
+
+    if (path.startsWith("/relation/")) {
+      if (method !== "GET") return fail(405, Codes.methodNotAllowed, "method not allowed");
+      return await this.#relation(decodeURIComponent(path.slice("/relation/".length)), url, principal);
+    }
+
     if (path === "/wipe") {
       if (method !== "POST") return fail(405, Codes.methodNotAllowed, "method not allowed");
       if (principal.kind !== "owner") return fail(403, Codes.forbidden, "owner credential required");
@@ -359,6 +422,7 @@ export class Graph extends DurableObject<Env> {
       maxExecutionMs?: unknown;
       accessMode?: unknown;
       dialect?: unknown;
+      rows?: unknown;
     } | null;
 
     const statement = typeof body?.statement === "string" ? body.statement : body?.cypher;
@@ -388,6 +452,42 @@ export class Graph extends DurableObject<Env> {
 
     const started = Date.now();
     const options = { maxExecutionMs: budget.maxExecutionMs, readOnly: mode === "read" };
+
+    // A batch: one statement, one parameter array per row. The shape a peer
+    // sends when it applies a write-back, and the shape a caller can use to
+    // insert a thousand rows without a thousand requests.
+    if (Array.isArray(body?.rows)) {
+      return await this.#batch(engine, statement, body.rows, options, mode, principal, started, body.params);
+    }
+
+    // Refresh the linked peers this statement mentions. Before it runs, because
+    // an engine cannot await: what the statement reads is what each peer had
+    // when the statement started.
+    if (request.headers.get(HOP_HEADER) !== null) {
+      // A peer asked us. Fanning out again would make a chain of objects each
+      // holding its own queue waiting on the next — the deadlock this host
+      // refuses to have. One hop is a federation; two is a cycle waiting to
+      // happen.
+      const linked = referencedRelations(statement, new Set(this.#links.keys()));
+      if (linked.length > 0) {
+        return fail(
+          400,
+          Codes.invalidRequest,
+          `this graph is answering a federated call and cannot federate further ` +
+            `(${linked.map((ref) => ref.alias).join(", ")})`,
+        );
+      }
+    } else {
+      try {
+        await this.#resolveLinks(engine, statement);
+      } catch (error) {
+        if (error instanceof FederationError) {
+          await this.#audit(principal, mode, statement, body.params, 0, Date.now() - started, error.code);
+          return fail(400, error.code, error.message);
+        }
+        return fail(400, Codes.invalidRequest, String((error as Error)?.message ?? error));
+      }
+    }
 
     let results: EngineResult[];
     try {
@@ -431,6 +531,71 @@ export class Graph extends DurableObject<Env> {
     }
     await this.#audit(principal, mode, statement, body.params, result.rows.length, Date.now() - started, failed?.code ?? null);
     return new Response(text, { headers: { "content-type": "application/json; charset=utf-8" } });
+  }
+
+  /**
+   * One statement, applied once per row.
+   *
+   * Inside a transaction where the engine has one, so a write-back is all or
+   * nothing on the peer: half a federation applied is worse than none, because
+   * the caller cannot tell which half. An engine whose storage refuses
+   * transactions applies the rows in order and says so in the answer.
+   */
+  async #batch(
+    engine: GraphEngine,
+    statement: string,
+    rows: unknown[],
+    options: { maxExecutionMs: number; readOnly: boolean },
+    mode: Mode,
+    principal: Principal,
+    started: number,
+    params: unknown,
+  ): Promise<Response> {
+    let applied = 0;
+    let failure: { code: string; message: string } | null = null;
+
+    if (rows.length > 0) {
+      if (engine.descriptor.transactions) {
+        const txId = await engine.txBegin(options.readOnly, options.maxExecutionMs);
+        try {
+          for (const row of rows) {
+            const result = await engine.txQuery(txId, statement, JSON.stringify(row));
+            if (result.error) {
+              failure = result.error;
+              break;
+            }
+            applied += 1;
+          }
+          if (failure) await engine.txRollback(txId);
+          else {
+            const committed = await engine.txCommit(txId);
+            if (committed.error) failure = committed.error;
+          }
+        } catch (error) {
+          await engine.txRollback(txId).catch(() => undefined);
+          failure = { code: Codes.invalidRequest, message: String((error as Error)?.message ?? error) };
+        }
+      } else {
+        for (const row of rows) {
+          const result = await engine.query(statement, JSON.stringify(row), options);
+          if (result.error) {
+            failure = result.error;
+            break;
+          }
+          applied += 1;
+        }
+      }
+    }
+    await this.#maybeFold(engine);
+    await this.#audit(principal, mode, statement, params, applied, Date.now() - started, failure?.code ?? null);
+
+    if (failure) return fail(400, failure.code, failure.message);
+    return json({
+      id: this.#name,
+      applied,
+      atomic: engine.descriptor.transactions,
+      rows: [{ applied }],
+    });
   }
 
   /** The engine's own schema, as a versioned document. */
@@ -535,6 +700,7 @@ export class Graph extends DurableObject<Env> {
     this.#engine = undefined;
     this.#txs.clear();
     this.#mounts.clear();
+    this.#links.clear();
 
     // `deleteAll` drops the engine's tables and the audit ring together — and
     // the credentials, which must survive: a wipe empties the *data*, not the
@@ -566,6 +732,263 @@ export class Graph extends DurableObject<Env> {
    * same engine family. That is not a limitation of the wire but of the binding:
    * an object is given the namespace that hosts it, and nothing else.
    */
+  // --- federation ----------------------------------------------------------
+
+  /**
+   * Link a live peer.
+   *
+   * A link is not a mount: it copies nothing, so there is no snapshot to fetch,
+   * no hash to compare and no write-back to conflict. What it needs instead is
+   * the peer's own credential, held in memory for as long as the link lasts —
+   * this object will use it to read rows and to apply writes, and it never
+   * writes it down.
+   */
+  async #link(request: Request, principal: Principal): Promise<Response> {
+    if (principal.kind === "data" && principal.mode !== "read_write") {
+      return fail(403, Codes.forbidden, "a read-only credential cannot link a peer for writing");
+    }
+    const body = (await request.json().catch(() => null)) as {
+      peer?: unknown;
+      engine?: unknown;
+      token?: unknown;
+      as?: unknown;
+      maxRows?: unknown;
+    } | null;
+
+    const peer = typeof body?.peer === "string" ? body.peer : "";
+    const token = typeof body?.token === "string" ? body.token : "";
+    if (!isGraphId(peer)) return fail(400, Codes.invalidRequest, "peer must be a database id");
+    if (token === "") return fail(400, Codes.invalidRequest, "token is required: a credential for the peer");
+    if (peer === this.#name) return fail(400, Codes.invalidRequest, "a database cannot link itself");
+
+    if (typeof body?.engine !== "string" || !isEngineKind(body.engine)) {
+      return fail(
+        400,
+        Codes.invalidRequest,
+        "engine is required: which engine hosts the peer, so the object knows which namespace to reach",
+      );
+    }
+    const engineKind = body.engine;
+
+    const requested = typeof body?.as === "string" && body.as !== "" ? body.as : peer;
+    if (!isLinkName(requested)) {
+      return fail(
+        400,
+        Codes.invalidRequest,
+        "as must be a SQL identifier: a letter or underscore, then letters, digits or underscores",
+      );
+    }
+    const alias = requested.toLowerCase();
+    if (this.#links.has(alias)) return fail(409, Codes.conflict, `${alias} is already linked`);
+    if (this.#mounts.has(alias)) return fail(409, Codes.conflict, `${alias} is already mounted`);
+
+    const engine = await this.#openEngine();
+    if (!engine.descriptor.federate || !engine.catalog || !engine.load) {
+      return fail(
+        501,
+        Codes.txUnsupported,
+        `the ${engine.descriptor.kind} engine cannot join across live peers: it has one catalog and no ATTACH`,
+      );
+    }
+
+    const namespace = namespaceFor(this.env, engineKind);
+    if (!namespace) {
+      return fail(
+        501,
+        Codes.txUnsupported,
+        `this object was given no namespace for the ${engineKind} engine, so it cannot reach a peer there`,
+      );
+    }
+
+    // A credential that does not open the peer is refused now rather than at the
+    // first statement, when the message would be about a table that is missing.
+    const response = await this.#peerCall(namespace, peer, "/info", { headers: { authorization: `Bearer ${token}` } });
+    if (!response.ok) {
+      return fail(
+        response.status === 401 || response.status === 403 ? 403 : response.status,
+        Codes.invalidRequest,
+        `the peer refused its credential: ${(await response.text()).slice(0, 200)}`,
+      );
+    }
+    const info = (await response.json()) as { engine?: { kind?: string }; writable?: boolean };
+    if (info.engine?.kind && info.engine.kind !== engineKind) {
+      return fail(
+        400,
+        Codes.invalidRequest,
+        `the peer is a ${info.engine.kind} database, not ${engineKind}`,
+      );
+    }
+
+    const maxRows =
+      typeof body?.maxRows === "number" && Number.isFinite(body.maxRows) && body.maxRows > 0
+        ? Math.min(Math.floor(body.maxRows), this.#caps.maxRows)
+        : this.#caps.maxRows;
+
+    this.#links.set(alias, {
+      peer,
+      engine: engineKind,
+      token,
+      maxRows,
+      reads: 0,
+      // A read credential can be linked — reading a peer is what it is for —
+      // but a write through the link would only be refused by the peer later.
+      writable: info.writable !== false,
+    });
+    await engine.catalog(alias);
+    return json({
+      id: this.#name,
+      peer,
+      engine: engineKind,
+      linked: alias,
+      max_rows: maxRows,
+      // Not the token: the link holds it, and nothing that leaves this object
+      // echoes a credential back.
+      note: "read `alias.relation` in a statement; write with POST /federate/:alias/apply",
+    });
+  }
+
+  /** Unlink a peer and drop the catalog the host built for it. */
+  async #unlink(alias: string, principal: Principal): Promise<Response> {
+    if (principal.kind !== "owner") return fail(403, Codes.forbidden, "owner credential required");
+    const name = alias.toLowerCase();
+    const link = this.#links.get(name);
+    if (!link) return fail(404, Codes.notFound, `no linked database named ${name}`);
+    const engine = await this.#openEngine();
+    await engine.unload?.(name);
+    this.#links.delete(name);
+    return json({ id: this.#name, unlinked: name, peer: link.peer });
+  }
+
+  /**
+   * A relation's rows, for a peer that is joining them.
+   *
+   * Any credential that can read may fetch one: the rows are the same rows the
+   * caller could get with `SELECT *`, so refusing here would protect nothing.
+   */
+  async #relation(name: string, url: URL, _principal: Principal): Promise<Response> {
+    const engine = await this.#openEngine();
+    if (!engine.relation) {
+      return fail(
+        501,
+        Codes.txUnsupported,
+        `the ${engine.descriptor.kind} engine cannot publish a relation: it has no rows to hand out`,
+      );
+    }
+    if (!isLinkName(name)) return fail(400, Codes.invalidRequest, "relation must be an identifier");
+    const asked = Number(url.searchParams.get("limit") ?? this.#caps.maxRows);
+    const limit = Number.isFinite(asked) && asked > 0 ? Math.min(Math.floor(asked), this.#caps.maxRows) : this.#caps.maxRows;
+    try {
+      const relation = await engine.relation(name, { limit });
+      return json(relation);
+    } catch (error) {
+      const message = String((error as Error)?.message ?? error);
+      return fail(/no (table|relation|label)/i.test(message) ? 404 : 400, Codes.invalidRequest, message);
+    }
+  }
+
+  /**
+   * Write rows to a linked peer.
+   *
+   * The one thing a federated relation cannot do is be written through: the
+   * relation is a table this object loaded, not a file the engine owns, so an
+   * `INSERT` into it would have nowhere to go. This is the honest alternative —
+   * the statement and the rows travel to the peer that owns them, and the peer
+   * runs the statement once per row inside one transaction.
+   */
+  async #apply(alias: string, request: Request, principal: Principal): Promise<Response> {
+    if (principal.kind === "data" && principal.mode !== "read_write") {
+      return fail(403, Codes.forbidden, "a read-only credential cannot write to a linked peer");
+    }
+    const body = (await request.json().catch(() => null)) as {
+      statement?: unknown;
+      rows?: unknown;
+      params?: unknown;
+    } | null;
+    const statement = typeof body?.statement === "string" ? body.statement : "";
+    if (statement.trim() === "") return fail(400, Codes.invalidRequest, "statement is required");
+    if (!Array.isArray(body?.rows)) return fail(400, Codes.invalidRequest, "rows must be an array of parameter arrays");
+
+    const link = this.#links.get(alias.toLowerCase());
+    if (!link) return fail(404, Codes.notFound, `no linked database named ${alias}`);
+    if (!link.writable) {
+      return fail(
+        403,
+        Codes.forbidden,
+        `${alias} was linked with a read-only credential, so nothing may be written through it`,
+      );
+    }
+    const namespace = namespaceFor(this.env, link.engine);
+    if (!namespace) return fail(501, Codes.txUnsupported, `no namespace for the ${link.engine} engine`);
+
+    const response = await this.#peerCall(namespace, link.peer, "/script", {
+      method: "POST",
+      headers: { authorization: `Bearer ${link.token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        statement,
+        rows: body.rows,
+        ...(body.params && typeof body.params === "object" ? { params: body.params } : {}),
+      }),
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      return fail(response.status, Codes.invalidRequest, `the peer refused the write: ${text.slice(0, 512)}`);
+    }
+    return new Response(text, { status: response.status, headers: { "content-type": "application/json; charset=utf-8" } });
+  }
+
+  /** One call to a peer object, with the timeout that keeps this queue moving. */
+  #peerCall(
+    namespace: DurableObjectNamespace,
+    peer: string,
+    path: string,
+    init: RequestInit = {},
+  ): Promise<Response> {
+    return namespace.get(namespace.idFromName(peer)).fetch(`https://graph.internal${path}`, {
+      ...init,
+      headers: { ...(init.headers as Record<string, string> | undefined), [HOP_HEADER]: "1" },
+      signal: AbortSignal.timeout(LINK_TIMEOUT_MS),
+    });
+  }
+
+  /**
+   * Refresh every federated relation a statement mentions.
+   *
+   * Before the statement, not during it: an engine cannot await, and a link is
+   * an HTTP call. So the statement reads what the peer had when the statement
+   * started, which is the strongest guarantee available without a distributed
+   * transaction — and the honest name for it is "read committed at statement
+   * start", not "a copy".
+   */
+  async #resolveLinks(engine: GraphEngine, statement: string): Promise<void> {
+    if (!engine.descriptor.federate || this.#links.size === 0) return;
+    if (!engine.catalog || !engine.load) return;
+    for (const ref of referencedRelations(statement, new Set(this.#links.keys()))) {
+      const link = this.#links.get(ref.alias)!;
+      const namespace = namespaceFor(this.env, link.engine);
+      if (!namespace) {
+        throw new FederationError(
+          Codes.txUnsupported,
+          `${ref.alias} is linked to the ${link.engine} engine, and this object has no namespace for it`,
+        );
+      }
+      const response = await this.#peerCall(
+        namespace,
+        link.peer,
+        `/relation/${encodeURIComponent(ref.relation)}?limit=${link.maxRows}`,
+        { headers: { authorization: `Bearer ${link.token}` } },
+      );
+      if (!response.ok) {
+        throw new FederationError(
+          Codes.invalidRequest,
+          `${ref.alias}.${ref.relation}: the peer answered ${response.status}: ${(await response.text()).slice(0, 300)}`,
+        );
+      }
+      const rows = await response.json();
+      link.reads += 1;
+      await engine.load(ref.alias, rows as never);
+    }
+  }
+
   async #attach(request: Request): Promise<Response> {
     const body = (await request.json().catch(() => null)) as {
       peer?: unknown;

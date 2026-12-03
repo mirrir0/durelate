@@ -621,6 +621,17 @@ export class DuckDB {
    * Scratch files are ignored: a snapshot carries the database, and letting a
    * restored write-ahead log exist makes DuckDB try to replay it.
    */
+  /**
+   * Hand the engine a file it may read but must not keep.
+   *
+   * DuckDB reads it through the same callbacks as any other file, so the bytes
+   * never enter wasm memory and the host stays the only holder of them. Drop it
+   * with {@link forget} when the statement that needed it has run.
+   */
+  register(path: string, bytes: Uint8Array): void {
+    this.#files.images.set(path, bytes);
+  }
+
   restore(files: Record<string, Uint8Array>): void {
     for (const [name, bytes] of Object.entries(files)) {
       if (name.endsWith(".wal")) continue;

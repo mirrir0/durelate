@@ -350,6 +350,54 @@ served by the host instead (`prefetch`, `attachRemote` in
 `src/duckdb-wasm/bindings.ts`), one range at a time, with S3 SigV4 computed with
 `crypto.subtle` — which is where an access-control decision belongs.
 
+### Federation — joining across live databases
+
+`duckdb` can also hold a **link** to another database, which is a different thing
+from the mount above. A mount copies bytes; a link copies nothing. Before each
+statement, the host asks every peer the statement mentions for the rows of the
+relations it names, and the peer answers from its own store at that moment. The
+rows land in an in-memory catalog, DuckDB joins them, and the catalog is gone
+when the object is evicted.
+
+```sh
+curl -s -X POST $BASE/graphs/$LAKE/federate -H "authorization: Bearer $LAKE_OWNER" \
+  -d '{"peer":"'$WAREHOUSE'","engine":"sqlite","token":"'$WAREHOUSE_OWNER'","as":"warehouse"}'
+
+curl -s -X POST $BASE/graphs/$LAKE/query -H "authorization: Bearer $LAKE_OWNER" \
+  -H 'content-type: application/json' \
+  -d '{"statement":"SELECT c.email, sum(o.amount) FROM warehouse.customers c JOIN warehouse.orders o ON o.customer_id = c.id GROUP BY c.email"}'
+```
+
+`engine` is required because an object is given the namespaces bound to the
+Worker that hosts it: it has to know which script hosts the peer. The `token` is
+the peer's own credential, held in memory for as long as the link lasts and never
+written down.
+
+A relation is whatever the peer's engine says it is. A relational engine has
+tables. A graph has two kinds of element type, so `Person` is one row per node
+and `FOLLOWS` is one row per edge, with `source` and `target` — which is what
+makes a graph joinable to itself and to a warehouse.
+
+**Reads are SQL; writes are a call.** A federated relation is a table the host
+loaded, so `INSERT` into it has nowhere to go. A write names the peer, the
+statement and the rows:
+
+```sh
+curl -s -X POST $BASE/graphs/$LAKE/federate/warehouse/apply \
+  -H "authorization: Bearer $LAKE_OWNER" -H 'content-type: application/json' \
+  -d '{"statement":"INSERT INTO customer_scores (email, tier) VALUES (?, ?) ON CONFLICT(email) DO UPDATE SET tier = excluded.tier",
+       "rows":[["ada@example.com","vip"]]}'
+```
+
+The peer runs the statement once per row, inside one transaction when its engine
+has one, and the answer says which it was: `atomic: true` for `duckdb`, `relate`
+and `pglite`, `atomic: false` for `sqlite`, whose storage refuses to hold a
+transaction open across statements. A batch that is not atomic applies in order
+and stops at the first failure, so a retry needs an upsert rather than an insert.
+
+`examples/federation/` runs the whole thing — a warehouse, a social graph and an
+analytics database, joined in one statement and written back to both.
+
 ### Comparison
 
 | | `relate` | `pglite` | `sqlite` | `duckdb` |
@@ -361,7 +409,8 @@ served by the host instead (`prefetch`, `attachRemote` in
 | snapshot | `DRLI1` | `PGDATA1` | `SQLITE1` | `DUCKDB1` |
 | managed transactions | yes | yes | **no** (`501`) | yes |
 | restore in place | yes | **no** (`501`) | yes | yes |
-| mount a peer | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
+| mount a peer's snapshot | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
+| link a live peer | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
 | fold | checkpoint + slot reclaim | `CHECKPOINT` | nothing | `CHECKPOINT` |
 | schema shape | `graph` | `relational` | `relational` | `relational` |
 | bundle | 3.1 MB gzipped | ~7 MB compressed | none | 6.3 MB gzipped |
@@ -429,7 +478,7 @@ changes bump the version; additive fields do not.
 | `POST /tenants` | operator | Create a tenant; the key is shown once. |
 | `GET /tenants` | operator | List tenants. |
 | `DELETE /tenants/:id` | operator | Delete a tenant (`?force` with databases). |
-| `POST /graphs` | tenant | Create a database. `{name?, engine?: "relate" \| "pglite" \| "sqlite"}` → `{id, name, engine, token}`. |
+| `POST /graphs` | tenant | Create a database. `{name?, engine?: "relate" \| "pglite" \| "sqlite" \| "duckdb"}` → `{id, name, engine, token}`. |
 | `GET /graphs` | tenant | This tenant's databases (operator: all). |
 | `GET /graphs/:id` | owner, data | Size, readiness, engine, token and transaction counts. |
 | `PATCH /graphs/:id` | owner | Rename. Nothing in storage moves. |
@@ -443,6 +492,14 @@ changes bump the version; additive fields do not.
 | `POST /graphs/:id/checkpoint` | owner | Fold the write-ahead log now. |
 | `POST /graphs/:id/export` | owner | Snapshot to D1 + R2 → record. |
 | `POST /graphs/:id/import` | owner | `{snapshotId}` → restore, archiving the pre-image (`501` for `pglite`). |
+| `POST /graphs/:id/attach` | owner | `{peer, token, as?, writable?}` → mount a peer's snapshot beside this one (`duckdb` only). |
+| `GET /graphs/:id/attach` | owner | Mounted peers. |
+| `DELETE /graphs/:id/attach/:name` | owner | Unmount. |
+| `POST /graphs/:id/attach/:name/flush` | owner | Write a mount back to its owner, with a compare-and-swap. |
+| `POST /graphs/:id/federate` | owner | `{peer, engine, token, as?, maxRows?}` → link a live peer. |
+| `GET /graphs/:id/federate` | owner | Linked peers. |
+| `DELETE /graphs/:id/federate/:name` | owner | Unlink. |
+| `POST /graphs/:id/federate/:name/apply` | owner | `{statement, rows}` → apply a statement once per row on the peer. |
 | `GET /graphs/:id/snapshots` | owner | Snapshot history. |
 | `GET /graphs/:id/snapshots/:sid` | owner | Download an image (`x-durelate-sha256`). |
 | `DELETE /graphs/:id/snapshots/:sid` | owner | Purge a snapshot. |
@@ -584,7 +641,19 @@ replaces the tables, and the next query reopens.
   replay. Mounts live in memory: an object that restarts must mount again.
 - **Peers must share an engine Worker.** An object is given the namespace that
   hosts it and nothing else, so a `duckdb` database can mount another `duckdb`
-  database and no other kind.
+  database and no other kind. A link names the peer's engine, and the DuckDB
+  Worker is bound to the other three so that it can reach them.
+- **A link is read committed at statement start, and not transactional.** The
+  rows are fetched before the statement runs, because an engine cannot await. A
+  statement inside a managed transaction therefore reads what the peer had
+  before the transaction began, and a peer's write is not rolled back with the
+  local one. Two databases, two transactions; the honest description is
+  federation, not distribution.
+- **A link lives in memory.** An object that restarts has to be linked again, and
+  the peer's credential goes with it — which is also why nothing is written down.
+- **One hop.** A peer that is answering a federated call may not federate
+  further. Two objects each waiting on the next is how a cycle of queues
+  deadlocks, so depth is capped at one and the refusal says so.
 - **Import replaces rather than merges.** It is reversible through the
   `pre-import` image, not incremental.
 - **Storage is reported, not enforced.** A write cannot be refused mid-statement

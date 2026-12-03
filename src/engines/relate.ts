@@ -17,6 +17,7 @@
  */
 
 import { liveSlots, reclaim } from "../catalog.ts";
+import { relationTypeOf, transferable } from "../federation.ts";
 import { exportImage, importImage } from "../image.ts";
 import { openGraph, parseEnvelope, type RelateDb } from "../relate.ts";
 import { readSchema } from "../schema.ts";
@@ -26,11 +27,15 @@ import type {
   EngineDescriptor,
   EngineResult,
   GraphEngine,
+  RelationRows,
   QueryOptions,
   SourceDocumentBase,
 } from "./types.ts";
 
 const PREVIEW = "ontology";
+
+/** A relation fetch is a read of one label; it does not need a full budget. */
+const RELATION_TIMEOUT_MS = 10_000;
 
 export const RELATE: EngineDescriptor = {
   kind: "relate",
@@ -41,6 +46,7 @@ export const RELATE: EngineDescriptor = {
   restore: "in-place",
   // Relate is one graph per store; there is no second store to mount.
   attach: false,
+  federate: false,
 };
 
 /** The engine's envelope, as the host's result. */
@@ -175,6 +181,88 @@ export class RelateEngine implements GraphEngine {
   /** Bytes folded so far — the host's trigger compares against this. */
   get foldedBytes(): number {
     return this.#foldedAt;
+  }
+
+  /**
+   * A label's nodes, as a relation.
+   *
+   * A graph has no tables, so the mapping is the one the schema document already
+   * makes: an element type is a relation, and its property keys are columns. The
+   * node id comes first, because two nodes can carry the same properties and a
+   * peer that joins on them would otherwise be unable to tell them apart.
+   *
+   * The columns are the union of the properties the rows actually carry. That is
+   * a sample, which the schema document deliberately refuses to do — but a
+   * transfer has to know what it is transferring, and an undeclared element type
+   * has no other source for its keys.
+   */
+  async relation(name: string, options: { limit: number }): Promise<RelationRows> {
+    const limit = Math.max(1, Math.floor(options.limit));
+    const escaped = name.replaceAll("`", "``");
+    // A graph has two kinds of element type and both are relations, so which
+    // one `name` is decides what it means. The schema document already says:
+    // a relationship type is matched as relationships, anything else as nodes.
+    const document = await this.schema({ graph: this.#id, counts: false });
+    const relationships = (document.element_types as { relationships: Array<{ type: string }> }).relationships;
+    const isRelationship = relationships.some((type) => type.type === name);
+
+    // The ends are returned as nodes and their ids read from the envelope: in
+    // Cypher `a.id` is a *property* called `id`, not the element's own id, so
+    // asking for it that way silently yields nulls.
+    const statement = isRelationship
+      ? `MATCH (a)-[r:\`${escaped}\`]->(b) RETURN a, b, r LIMIT ${limit + 1}`
+      : `MATCH (n:\`${escaped}\`) RETURN n LIMIT ${limit + 1}`;
+    const result = await this.query(statement, null, { maxExecutionMs: RELATION_TIMEOUT_MS });
+    if (result.error) throw new Error(result.error.message);
+
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    const flattened: Array<{ head: unknown[]; properties: Record<string, unknown> }> = [];
+    for (const row of result.rows) {
+      const element = (isRelationship ? row.r : row.n) as
+        | { id?: unknown; properties?: Record<string, unknown> }
+        | undefined;
+      const properties = element?.properties ?? {};
+      for (const key of Object.keys(properties)) {
+        if (!seen.has(key)) {
+          seen.add(key);
+          keys.push(key);
+        }
+      }
+      // A node is identified by its own id; a relationship by the two ends,
+      // which is what makes it joinable to the nodes it connects.
+      const source = row.a as { id?: unknown } | undefined;
+      const target = row.b as { id?: unknown } | undefined;
+      flattened.push({
+        head: isRelationship
+          ? [transferable(source?.id), transferable(target?.id)]
+          : [transferable(element?.id)],
+        properties,
+      });
+    }
+
+    const types = new Map<string, ReturnType<typeof relationTypeOf>>();
+    for (const { properties } of flattened) {
+      for (const key of keys) {
+        const value = properties[key];
+        if (value === null || value === undefined) continue;
+        if (!types.has(key)) types.set(key, relationTypeOf(typeof value === "number" ? "float" : typeof value));
+      }
+    }
+
+    const columns = [
+      ...(isRelationship
+        ? [
+            { name: "source", type: "integer" as const },
+            { name: "target", type: "integer" as const },
+          ]
+        : [{ name: "id", type: "integer" as const }]),
+      ...keys.map((key) => ({ name: key, type: types.get(key) ?? "string" })),
+    ];
+    const rows = flattened
+      .slice(0, limit)
+      .map(({ head, properties }) => [...head, ...keys.map((key) => transferable(properties[key]))]);
+    return { name, columns, rows, truncated: flattened.length > limit };
   }
 
   async schema(options: { graph: string; counts: boolean }): Promise<SourceDocumentBase & Record<string, unknown>> {

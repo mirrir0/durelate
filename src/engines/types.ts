@@ -56,6 +56,46 @@ export interface EngineDescriptor {
    * answers `501` rather than inventing one.
    */
   attach: boolean;
+  /**
+   * Whether this engine can join across *live* peer databases.
+   *
+   * Not the same question as {@link attach}. A mount is a copy: it is fetched,
+   * written to, and sent back. Federation is a link — the rows a statement
+   * reads come from the peer at the moment the statement runs, and a write goes
+   * to the peer that owns them. DuckDB can hold a second catalog beside its own,
+   * which is what makes that possible; the other engines have one store, so the
+   * host answers `501`.
+   */
+  federate: boolean;
+}
+
+/**
+ * The types a relation's columns may carry.
+ *
+ * A deliberately small set, because its job is to cross an engine boundary
+ * without either side learning the other's type system. An engine that cannot
+ * name a type says `string`, and a value that will not fit one is a bug in that
+ * engine's mapping rather than a reason for this list to grow.
+ */
+export type RelationType = "string" | "integer" | "number" | "boolean" | "timestamp";
+
+export interface RelationColumn {
+  name: string;
+  type: RelationType;
+}
+
+/**
+ * A relation's rows, in the shape a peer can load into its own catalog.
+ *
+ * Rows are positional and follow `columns`, because the column order is the
+ * only thing both sides are guaranteed to agree on.
+ */
+export interface RelationRows {
+  name: string;
+  columns: RelationColumn[];
+  rows: unknown[][];
+  /** True when the peer stopped at its row limit rather than at the end. */
+  truncated: boolean;
 }
 
 export interface EngineError {
@@ -169,6 +209,36 @@ export interface GraphEngine {
 
   /** The attachments currently mounted, if the engine has any. */
   attached?(): string[];
+
+  /**
+   * One relation's rows, for a peer that wants to join them.
+   *
+   * Every engine is a *source*: it has to be able to say what a named relation
+   * contains, because another database may federate it. `limit` is the caller's
+   * cap and the engine must honour it, reporting `truncated` rather than
+   * silently stopping.
+   */
+  relation?(name: string, options: { limit: number }): Promise<RelationRows>;
+
+  /**
+   * Give the engine a catalog named `alias` that later statements can read.
+   *
+   * Only an engine that declares `federate` implements this, and only the host
+   * calls it: the host decides which peers exist, the engine decides how to
+   * hold one.
+   */
+  catalog?(alias: string): Promise<void>;
+
+  /**
+   * Replace `alias`.`relation` with these rows.
+   *
+   * Called before each statement that mentions the relation, so what a
+   * statement reads is what the peer had when the statement started.
+   */
+  load?(alias: string, relation: RelationRows): Promise<void>;
+
+  /** Drop a catalog and everything the host loaded into it. */
+  unload?(alias: string): Promise<void>;
 
   /** Drop every handle. The host may then delete the underlying storage. */
   close(): Promise<void>;
