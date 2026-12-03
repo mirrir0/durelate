@@ -143,6 +143,12 @@ export const sha256Hex = async (value: string): Promise<string> => {
   return hex(new Uint8Array(digest));
 };
 
+/** The same hash over bytes, for snapshot images that are not text. */
+export const sha256Bytes = async (bytes: Uint8Array): Promise<string> => {
+  const digest = await crypto.subtle.digest("SHA-256", bytes as unknown as BufferSource);
+  return hex(new Uint8Array(digest));
+};
+
 /** Length-independent compare, so a wrong token leaks nothing by timing. */
 export function sameHash(a: string, b: string): boolean {
   if (a.length !== b.length) return false;

@@ -69,6 +69,9 @@ export const SQLITE: EngineDescriptor = {
   // API is a synchronous callback, which cannot span two HTTP requests.
   transactions: false,
   restore: "in-place",
+  // One store, no `ATTACH`: the object's own SQLite has no second database to
+  // mount.
+  attach: false,
 };
 
 const WRITE_KEYWORD =

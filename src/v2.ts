@@ -39,6 +39,7 @@ export const discovery = (origin: string) => ({
       { engine: "relate", dialect: "cypher" },
       { engine: "pglite", dialect: "postgres" },
       { engine: "sqlite", dialect: "sqlite" },
+      { engine: "duckdb", dialect: "duckdb" },
     ],
   },
 });

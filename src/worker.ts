@@ -259,6 +259,36 @@ async function route(
         if (method !== "POST") return fail(405, Codes.methodNotAllowed, "method not allowed");
         return wipeGraph(request, env, row);
 
+      case "attach": {
+        // Mount a peer database, by id. The object does the fetching — egress
+        // is the host's — so the body carries the *peer's* credential, while
+        // the caller's own credential authorizes the mount itself.
+        if (segments.length === 3) {
+          if (method === "POST" || method === "GET") {
+            return forward(env, id, "/attach", {
+              method,
+              headers: { ...authHeader(request), "content-type": "application/json" },
+              ...(method === "POST" ? { body: await request.text() } : {}),
+            });
+          }
+          return fail(405, Codes.methodNotAllowed, "method not allowed");
+        }
+        if (segments.length === 4 && method === "DELETE") {
+          return forward(env, id, `/attach/${encodeURIComponent(segments[3]!)}`, {
+            method: "DELETE",
+            headers: authHeader(request),
+          });
+        }
+        if (segments.length === 5 && segments[4] === "flush" && method === "POST") {
+          return forward(env, id, `/attach/${encodeURIComponent(segments[3]!)}/flush`, {
+            method: "POST",
+            headers: { ...authHeader(request), "content-type": "application/json" },
+            body: await request.text(),
+          });
+        }
+        return fail(405, Codes.methodNotAllowed, "method not allowed");
+      }
+
       case "tokens": {
         if (segments.length === 3) {
           if (method === "POST" || method === "GET") {
@@ -1005,6 +1035,10 @@ const service = (origin: string) => ({
     "POST   /graphs/:id/script           statements",
     "GET    /graphs/:id/schema           the versioned schema document",
     "GET    /graphs/:id/audit            the query ring",
+    "POST   /graphs/:id/attach           mount a peer database's snapshot",
+    "GET    /graphs/:id/attach           the mounted peers",
+    "DELETE /graphs/:id/attach/:name     unmount one",
+    "POST   /graphs/:id/attach/:name/flush  write an attachment back to its owner",
     "GET    /graphs/:id/events           control-plane events",
     "POST   /graphs/:id/checkpoint       fold the WAL",
     "POST   /graphs/:id/export           snapshot to D1 + R2",

@@ -83,6 +83,12 @@ export default Alchemy.Stack(
 
     const sqlite = yield* engineWorker("Sqlite", "./src/workers/sqlite.ts", []);
 
+    // DuckDB ships its module plus the blank database it starts from.
+    const duckdb = yield* engineWorker("Duckdb", "./src/workers/duckdb.ts", [
+      { type: "CompiledWasm", globs: [`${process.cwd()}/src/**/*.wasm`] },
+      { type: "Data", globs: [`${process.cwd()}/src/**/*.data`] },
+    ]);
+
     const api = yield* Cloudflare.Worker("Api", {
       main: "./src/worker.ts",
       compatibility: { date: "2026-11-02" },
@@ -105,6 +111,10 @@ export default Alchemy.Stack(
           className: "Graph",
           scriptName: sqlite.workerName,
         }),
+        GRAPH_DUCKDB: Cloudflare.DurableObject("GraphDuckdb", {
+          className: "Graph",
+          scriptName: duckdb.workerName,
+        }),
       },
     });
 
@@ -116,6 +126,7 @@ export default Alchemy.Stack(
         relate: relate.workerName,
         pglite: pglite.workerName,
         sqlite: sqlite.workerName,
+        duckdb: duckdb.workerName,
       },
     };
   }),

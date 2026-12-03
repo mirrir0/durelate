@@ -39,6 +39,8 @@ export const RELATE: EngineDescriptor = {
   snapshotFormat: "DRLI1",
   transactions: true,
   restore: "in-place",
+  // Relate is one graph per store; there is no second store to mount.
+  attach: false,
 };
 
 /** The engine's envelope, as the host's result. */

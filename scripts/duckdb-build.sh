@@ -93,6 +93,15 @@ tail = '''if (typeof exports === "object" && typeof module === "object") {
 '''
 if tail in src:
     src = src.replace(tail, "export default DuckDB;\n")
+
+# Emscripten sniffs for Node through `globalThis.process.versions.node`. A
+# deployed Worker has that when the bundler enables `nodejs_compat` — which it
+# does here, because this glue contains a dead `require("node:fs")` — and the
+# Node branch then reads `__dirname`, which does not exist. This module is only
+# ever instantiated in a Worker, so say so instead of guessing.
+node = 'var ENVIRONMENT_IS_NODE = globalThis.process?.versions?.node && globalThis.process?.type != "renderer";'
+if node in src:
+    src = src.replace(node, "var ENVIRONMENT_IS_NODE = false;")
 open(sys.argv[2], "w").write(src)
 EOF_PATCH
   echo "== synced to src/duckdb-wasm =="

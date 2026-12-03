@@ -2,23 +2,24 @@
 
 durelate is a host. It owns identity, credentials, caps, audit, snapshots, the
 queue, and the wire. An **engine** owns a query language and the bytes it stores
-them in. Three ship — how each is created and what it does on first open is in
+them in. Four ship — how each is created and what it does on first open is in
 the README's [Engines](../README.md#engines) section; this document
 is the contract behind it.
 
-| | `relate` | `pglite` | `sqlite` |
-|---|---|---|---|
-| dialect | `cypher` | `postgres` | `sqlite` |
+| | `relate` | `pglite` | `sqlite` | `duckdb` |
+|---|---|---|---|---|
+| dialect | `cypher` | `postgres` | `sqlite` | `duckdb` |
 | what it is | Relate's wasm build, vendored and patched | **PostgreSQL 18 compiled to wasm**, in the object | the Durable Object's own storage, as a SQL source |
 | storage | `opfs://<id>` through the OPFS shim, chunked into `ctx.storage.sql` | a POSIX filesystem in `ctx.storage.sql`, 8 KiB pages | `ctx.storage.sql` directly |
-| snapshot | `DRLI1` | `PGDATA1` (gzipped `PGFS1`: a header per file, then its bytes) | `SQLITE1` (structured dump: DDL + rows) |
+| snapshot | `DRLI1` | `PGDATA1` (gzipped `PGFS1`: a header per file, then its bytes) | `SQLITE1` (structured dump: DDL + rows) | `DUCKDB1` (length-prefixed container of the database file) |
 | schema shape | `graph` — element types, labels, constraints | `relational`, from `information_schema` | `relational` — tables, columns, indexes, keys |
-| managed transactions | yes | yes — real `BEGIN`/`COMMIT` | **no** (see below) |
-| restore in place | yes | **no** (see below) | yes |
+| managed transactions | yes | yes — real `BEGIN`/`COMMIT` | **no** (see below) | yes |
+| restore in place | yes | **no** (see below) | yes | yes — the module is reused, only the connection and images are replaced |
+| mount a peer | no | no | no | **yes** — `ATTACH`, read-only or writable with write-back |
 | parameters | named (`{"n": 1}`) | positional (`[1]`, `$1` in the SQL) | positional (`[1]`) |
 | fold | WAL checkpoint + slot reclaim | `CHECKPOINT` | nothing to fold |
-| bundle cost | 8.2 MB wasm (3.1 MB gzip) | 10.1 MB wasm + 4.5 MB seed + 0.4 MB initdb (compressed: ~7 MB) | none |
-| cold boot | ~200 ms | ~1–4 s | instant |
+| bundle cost | 8.2 MB wasm (3.1 MB gzip) | 10.1 MB wasm + 4.5 MB seed + 0.4 MB initdb (compressed: ~7 MB) | none | 26.5 MB wasm (6.3 MB gzip) + 12 KB seed |
+| cold boot | ~200 ms | ~1–4 s | instant | ~150 ms |
 
 The default is `relate`, which is what every graph created before the host
 learned any other engine already is. The engine is fixed at creation: it decides the
@@ -35,6 +36,7 @@ query(statement, params, options): EngineResult
 script(statement, params, options): EngineResult[]
 txBegin / txQuery / txCommit / txRollback / txCloseAll
 checkpoint() / storageBytes() / schema() / exportImage() / importImage() / close()
+attach?(name, bytes, {readOnly}) / flush?(name) / detach?(name) / attached?()
 ```
 
 An engine may suspend mid-statement — PGlite does, because its filesystem
@@ -173,7 +175,33 @@ No extensions (PGlite's build has no arbitrary `CREATE EXTENSION`), no
 is not implemented — durelate's own HTTP wire is the interface, the same as for
 the other two engines.
 
-## The limit that applies to all three
+## DuckDB: what the host had to add
+
+DuckDB is the only engine that came from outside Relate's OPFS problem and
+PGlite's memory problem, and it brought a different one: it writes to a *file*,
+and a file here is a map of bytes in the object's SQLite.
+
+- **Direct IO.** Through DuckDB's page buffer a checkpoint writes its data blocks
+  and then loses the header block in a cached frame that
+  `duckdb_web_flush_files` never writes back, so the file on disk still describes
+  the database as it was opened. `useDirectIO` makes the map *be* the file.
+- **One runtime per isolate, dispatched per module.** Emscripten's glue reads
+  `globalThis.DUCKDB_RUNTIME` — a single slot. A runtime closed over one module's
+  filesystem means the last module created in an isolate serves every earlier
+  one's file calls, and two graphs then share one image. `installRuntime`
+  therefore installs once and resolves the filesystem from the module the glue
+  passes as its first argument, in a `WeakMap`.
+- **Parameters are bound.** `query` runs a prepared statement whenever the caller
+  supplied parameters, so a value cannot end a literal. Interpolating would make
+  the host the injection surface.
+- **`self.location`.** Emscripten computes a script directory with
+  `self.location.href`; a deployed Worker has no `location`, and `wrangler dev`
+  hides that with a build-time `define`. The binding defines a harmless one.
+- **`ENVIRONMENT_IS_NODE`.** A Worker the bundler has given `nodejs_compat` makes
+  `globalThis.process.versions.node` truthy, so the glue takes the Node path and
+  reads `__dirname`. The build script pins the flag to `false`.
+
+## The limit that applies to every engine
 
 A statement budget is enforced inline, at the engine's cancellation points,
 against a host clock. On Cloudflare **time is frozen for the duration of a

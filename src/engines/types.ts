@@ -16,10 +16,10 @@
  */
 
 /** What the wire accepts. One dialect per engine, for now. */
-export type Dialect = "cypher" | "sqlite" | "postgres";
+export type Dialect = "cypher" | "sqlite" | "postgres" | "duckdb";
 
 /** The registry's `engine` column. Stable strings: they are in the API. */
-export type EngineKind = "relate" | "pglite" | "sqlite";
+export type EngineKind = "relate" | "pglite" | "sqlite" | "duckdb";
 
 export interface EngineDescriptor {
   kind: EngineKind;
@@ -48,6 +48,14 @@ export interface EngineDescriptor {
    * is loaded by the next isolate and the host restarts the object.
    */
   restore: "in-place" | "restart";
+  /**
+   * Whether another database's snapshot can be mounted beside this one.
+   *
+   * DuckDB is a multi-database engine: it can `ATTACH` a file and join across
+   * both. The other engines have one store and no such verb, so the host
+   * answers `501` rather than inventing one.
+   */
+  attach: boolean;
 }
 
 export interface EngineError {
@@ -139,12 +147,35 @@ export interface GraphEngine {
    */
   importImage(bytes: Uint8Array): Promise<void>;
 
+  /**
+   * Mount another database's snapshot beside this one, when `descriptor.attach`
+   * is true. The bytes are always handed over by the host, never fetched here:
+   * egress belongs to the host, which is where a permission check belongs too.
+   */
+  attach?(
+    name: string,
+    bytes: Uint8Array,
+    options?: { readOnly?: boolean },
+  ): Promise<{ name: string; tables: string[] }>;
+
+  /**
+   * Hand back the current bytes of an attachment, so they can be written to
+   * whoever owns them. The host ships them; the engine never does.
+   */
+  flush?(name: string): Promise<Uint8Array>;
+
+  /** Unmount an attachment. Only meaningful where {@link attach} exists. */
+  detach?(name: string): Promise<void>;
+
+  /** The attachments currently mounted, if the engine has any. */
+  attached?(): string[];
+
   /** Drop every handle. The host may then delete the underlying storage. */
   close(): Promise<void>;
 }
 
 /** Every engine the host can open, by registry name. */
-export const ENGINE_KINDS: readonly EngineKind[] = ["relate", "pglite", "sqlite"];
+export const ENGINE_KINDS: readonly EngineKind[] = ["relate", "pglite", "sqlite", "duckdb"];
 
 export const isEngineKind = (value: unknown): value is EngineKind =>
   typeof value === "string" && (ENGINE_KINDS as readonly string[]).includes(value);
@@ -154,4 +185,10 @@ export const DEFAULT_ENGINE: EngineKind = "relate";
 
 /** The dialect a kind speaks, without opening it. */
 export const dialectOf = (kind: EngineKind): Dialect =>
-  kind === "sqlite" ? "sqlite" : kind === "pglite" ? "postgres" : "cypher";
+  kind === "sqlite"
+    ? "sqlite"
+    : kind === "pglite"
+      ? "postgres"
+      : kind === "duckdb"
+        ? "duckdb"
+        : "cypher";

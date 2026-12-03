@@ -1,9 +1,9 @@
 # DuRelate
 
 DuRelate runs relational and graph databases on Cloudflare. Each database lives
-in its own Durable Object, and one of three engines answers its queries: Relate
-for Cypher graphs, PostgreSQL 18 for relational data, or SQLite for relational
-data that can use the object's own storage. Every database speaks the same HTTP
+in its own Durable Object, and one of four engines answers its queries: Relate
+for Cypher graphs, PostgreSQL 18 or SQLite for relational data, or DuckDB, which
+can also mount another database and join across both. Every database speaks the same HTTP
 wire, and every snapshot is archived in D1 and mirrored in R2.
 
 | engine | kind | what runs |
@@ -11,9 +11,10 @@ wire, and every snapshot is archived in D1 and mirrored in R2.
 | `relate` | graph (Cypher) | Relate's wasm build, vendored and patched |
 | `pglite` | relational (PostgreSQL) | PostgreSQL 18.3 compiled to wasm |
 | `sqlite` | relational (SQLite) | the Durable Object's own storage |
+| `duckdb` | relational + files (DuckDB) | DuckDB 1.4 compiled to wasm, built here |
 
 The engine is chosen when a database is created and never changes. Everything
-around it is the same for all three: ids and credentials, caps and audit,
+around it is the same for all four: ids and credentials, caps and audit,
 snapshots and the wire.
 
 **Contents**
@@ -25,7 +26,7 @@ snapshots and the wire.
 
 ## Deploy
 
-`pnpm deploy` provisions one D1 database, one R2 bucket and **four Workers**:
+`pnpm deploy` provisions one D1 database, one R2 bucket and **five Workers**:
 
 | Worker | Role | Script |
 |---|---|---|
@@ -33,6 +34,7 @@ snapshots and the wire.
 | `durelate-relate` | hosts `Graph` with the `relate` engine | `src/workers/relate.ts` |
 | `durelate-pglite` | hosts `Graph` with the `pglite` engine | `src/workers/pglite.ts` |
 | `durelate-sqlite` | hosts `Graph` with the `sqlite` engine | `src/workers/sqlite.ts` |
+| `durelate-duckdb` | hosts `Graph` with the `duckdb` engine | `src/workers/duckdb.ts` |
 
 Worker names carry the stage suffix (e.g. `durelate-relate-live-orchid-…`). The
 control plane binds each engine Worker's `Graph` class **across scripts** and
@@ -69,7 +71,7 @@ from any machine, including CI where nothing but a Cloudflare token exists.
 `DURELATE_STATE=local` keeps state in `.alchemy/state` instead.
 
 For local work, `pnpm dev` runs **one** script (`src/workers/all.ts`) that
-registers all three engines and a single `GRAPH` namespace, on
+registers all four engines and a single `GRAPH` namespace, on
 `127.0.0.1:8787` with `ADMIN_TOKEN=local-operator-token`. The routing code is the
 same; there is one binding instead of four.
 
@@ -193,7 +195,7 @@ wire.
 ### Creating a database of a given engine
 
 `POST /graphs` takes `{"name"?, "engine"?}`. The `engine` field is one of
-`relate`, `pglite` or `sqlite`; anything else is refused with `400`. Four things
+`relate`, `pglite`, `sqlite` or `duckdb`; anything else is refused with `400`. Four things
 happen, in order:
 
 1. **The control plane writes the intent.** A D1 row records the id, tenant,
@@ -290,26 +292,83 @@ read-only connection to open; a column literally named `delete` is refused.
 Its snapshot format is `SQLITE1`, a structured dump of DDL plus rows read from
 `sqlite_master`. There is nothing to fold.
 
+### `duckdb` — relational, and a second database can be mounted
+
+DuckDB 1.4.1 compiled to wasm. It is the only engine here that is also a
+*federation* engine: it can mount another database's file and join across both
+in one statement, which is how two durelate databases read and write each other.
+
+**Opens.** The module is instantiated in-thread — no Web Worker, no fetch for the
+binary — and driven through DuckDB's own C API. The graph's file lives in the
+object's SQLite as `duckdb_files` plus `duckdb_chunks`, 128 KiB at a time, and a
+fold is a `CHECKPOINT` followed by writing the file image back. Direct IO is what
+makes that a real snapshot: through DuckDB's page buffer a checkpoint writes its
+data blocks and then loses the header block in a frame that is never flushed, so
+the file still describes the database as it was opened.
+
+**Statements.** DuckDB SQL with positional parameters, which are **bound**
+through a prepared statement rather than pasted into the text — a string
+parameter cannot end a literal or a statement:
+
+```json
+{"statement":"SELECT city FROM people WHERE age > ?","parameters":[30]}
+```
+
+**Mounting another database.** `POST /graphs/:id/attach` takes a peer id and a
+credential for that peer. The object fetches the peer's snapshot itself — egress
+belongs to the host, and DuckDB never touches the network — and mounts it:
+
+```sh
+# read-only, with a read token
+curl -s -X POST $BASE/graphs/$BETA/attach -H "authorization: Bearer $BETA_OWNER" \
+  -d '{"peer":"'$ALPHA'","token":"dk_…","as":"alpha"}'
+
+# writable, with the peer's owner token
+curl -s -X POST $BASE/graphs/$BETA/attach -H "authorization: Bearer $BETA_OWNER" \
+  -d '{"peer":"'$ALPHA'","token":"ok_…","as":"alpha","writable":true}'
+
+curl -s -H "authorization: Bearer $BETA_OWNER" -H 'content-type: application/json' \
+  -d '{"statement":"SELECT city, people FROM alpha.city"}' $BASE/graphs/$BETA/query
+```
+
+A writable mount is a copy, not a lock: writes land in the mounting object's
+bytes, and `POST /graphs/:id/attach/:name/flush` sends them home. The peer
+accepts them only if its own bytes still hash to what was mounted — a stale
+mount gets `409` instead of overwriting work it never saw. A mount is a handle
+in memory, so it does not survive the object restarting; the peer's file is
+untouched until a flush.
+
+**Capabilities.** Real transactions (`BEGIN` … `COMMIT` across requests), and a
+restore that lands in place: the module is reused and only the connection and
+file images are replaced. Its snapshot format is `DUCKDB1` — a length-prefixed
+container of the database file, because base64 in JSON would spend a third of
+the import budget on inflation.
+
+**Not in this build.** No HTTP filesystem: `INSTALL httpfs` fails, dynamic
+extension loading is off, and DuckDB cannot sign a request. Remote files are
+served by the host instead (`prefetch`, `attachRemote` in
+`src/duckdb-wasm/bindings.ts`), one range at a time, with S3 SigV4 computed with
+`crypto.subtle` — which is where an access-control decision belongs.
+
 ### Comparison
 
-| | `relate` | `pglite` | `sqlite` |
-|---|---|---|---|
-| kind | graph | relational | relational |
-| dialect | `cypher` | `postgres` | `sqlite` |
-| parameters | named | positional (`$1`) | positional (`?`) |
-| storage | `opfs://<id>` via the shim, `relate_files` / `relate_chunks` | `pglite_files` / `pglite_pages` | `ctx.storage.sql` directly |
-| snapshot | `DRLI1` | `PGDATA1` | `SQLITE1` |
-| managed transactions | yes | yes | **no** (`501`) |
-| restore in place | yes | **no** (`501`) | yes |
-| fold | checkpoint + slot reclaim | `CHECKPOINT` | nothing |
-| schema shape | `graph` | `relational` | `relational` |
-| bundle | 3.1 MB gzipped | ~7 MB compressed | none |
-| cold boot | ~200 ms | 1–4 s | instant |
+| | `relate` | `pglite` | `sqlite` | `duckdb` |
+|---|---|---|---|---|
+| kind | graph | relational | relational | relational |
+| dialect | `cypher` | `postgres` | `sqlite` | `duckdb` |
+| parameters | named | positional (`$1`) | positional (`?`) | positional (`?`) |
+| storage | `opfs://<id>` via the shim, `relate_files` / `relate_chunks` | `pglite_files` / `pglite_pages` | `ctx.storage.sql` directly | `duckdb_files` / `duckdb_chunks` |
+| snapshot | `DRLI1` | `PGDATA1` | `SQLITE1` | `DUCKDB1` |
+| managed transactions | yes | yes | **no** (`501`) | yes |
+| restore in place | yes | **no** (`501`) | yes | yes |
+| mount a peer | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
+| fold | checkpoint + slot reclaim | `CHECKPOINT` | nothing | `CHECKPOINT` |
+| schema shape | `graph` | `relational` | `relational` | `relational` |
+| bundle | 3.1 MB gzipped | ~7 MB compressed | none | 6.3 MB gzipped |
+| cold boot | ~200 ms | 1–4 s | instant | ~150 ms |
 
 `docs/ENGINES.md` documents the contract (`src/engines/types.ts`), the capability
-declarations, and how to add an engine. One is built but not registered:
-`src/duckdb-wasm/` is a locally compiled DuckDB module with an in-thread binding,
-S3 signing and range reads, awaiting an engine implementation.
+declarations, and how to add an engine.
 
 ## Wire
 
@@ -517,6 +576,15 @@ replaces the tables, and the next query reopens.
 - **One writer.** A Durable Object is single-threaded, so statements serialise
   inside a database. That is the engine's own model — and why the transaction
   registry needs no locks — but one slow statement delays the next.
+- **A mount is a copy, not a lock.** Attaching a peer copies its bytes, so the
+  peer is not held and can keep writing. A write-back is accepted only if the
+  peer's bytes still hash to what was mounted (`409` otherwise), which makes the
+  conflict visible rather than silent — but it is a compare-and-swap, not a
+  transaction, and two mounts can still each do work that the other has to
+  replay. Mounts live in memory: an object that restarts must mount again.
+- **Peers must share an engine Worker.** An object is given the namespace that
+  hosts it and nothing else, so a `duckdb` database can mount another `duckdb`
+  database and no other kind.
 - **Import replaces rather than merges.** It is reversible through the
   `pre-import` image, not incremental.
 - **Storage is reported, not enforced.** A write cannot be refused mid-statement
@@ -576,7 +644,7 @@ pnpm test           # all three layers
 |---|---|---|
 | `pnpm test:unit` | bun | the pure parts: graph-type parser, ids/tokens, caps, v2 translation, audit hashing, schema document, SigV4 |
 | `pnpm test:workerd` | workerd, in-process | the real object: shim, catalog, image round-trip, schema derivation, tokens, transactions, timeout, audit — real DO SQLite and real wasm |
-| `pnpm test:blackbox` | against a URL | the wire: mint → query → schema → caps → tx → export/import → delete, as a client sees it, for all three engines |
+| `pnpm test:blackbox` | against a URL | the wire: mint → query → schema → caps → tx → export/import → delete, as a client sees it, for every engine |
 
 `pnpm test:blackbox` needs a running stack (`pnpm dev`, or `DURELATE_URL`). The
 statement-timeout case lives in the workerd layer only: it is the one behaviour
@@ -602,7 +670,12 @@ The contract itself is [docs/OPFS-SHIM.md](docs/OPFS-SHIM.md).
 **DuckDB.** `scripts/duckdb-build.sh` builds DuckDB's wasm module from source
 (v1.33.0, `relsize`/`mvp`, 26.5 MB raw / 6.28 MB gzipped) and vendors it under
 `src/duckdb-wasm/`, which also carries an in-thread binding, SigV4 signing and
-range reads. It is not registered as an engine yet; see that directory's README.
+range reads. The script patches the generated glue twice after building: once to
+turn the CommonJS tail into an export, and once to pin `ENVIRONMENT_IS_NODE` to
+`false`, because a Worker that the bundler has given `nodejs_compat` otherwise
+takes Emscripten's Node path and reads `__dirname`, which does not exist there.
+`node scripts/quack-live.mjs` proves two deployed databases reading and writing
+each other.
 
 ## Design notes
 

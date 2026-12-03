@@ -36,7 +36,7 @@ import {
   type EngineResult,
   type GraphEngine,
 } from "./engines/types.ts";
-import { newDataToken, parseToken, sameHash, sha256Hex, txId } from "./ids.ts";
+import { isGraphId, newDataToken, parseToken, sameHash, sha256Bytes, sha256Hex, txId } from "./ids.ts";
 import { isValidGraphName } from "./relate.ts";
 import { isWasmTrap } from "./relate-wasm/trap.js";
 import { Codes, envelopeJson, envelopeOf, fail, json } from "./wire.ts";
@@ -117,6 +117,13 @@ export class Graph extends DurableObject<Env> {
   /** The one queue every engine-touching request runs on. */
   #queue: Promise<unknown> = Promise.resolve();
   #txs = new Map<string, TxEntry>();
+  /**
+   * Mounted peers, by alias. In memory on purpose: a mount is a handle on
+   * another object, and an object that restarts has to be told to mount again.
+   * `base` is the hash of the bytes it was mounted from — the compare-and-swap
+   * that stops a write-back from overwriting someone else's work.
+   */
+  #mounts = new Map<string, { peer: string; base: string; writable: boolean }>();
   #txSeq = 0;
   #schemaReady = false;
 
@@ -251,7 +258,9 @@ export class Graph extends DurableObject<Env> {
       if (method !== "GET" && method !== "POST") {
         return fail(405, Codes.methodNotAllowed, "method not allowed");
       }
-      if (principal.kind !== "owner") return fail(403, Codes.forbidden, "owner credential required");
+      // A data token may export: the snapshot is the same data `SELECT *` would
+      // return, so refusing here would protect nothing and would make one
+      // database unable to mount another with a read credential.
       return await this.#export();
     }
 
@@ -259,6 +268,37 @@ export class Graph extends DurableObject<Env> {
       if (method !== "POST") return fail(405, Codes.methodNotAllowed, "method not allowed");
       if (principal.kind !== "owner") return fail(403, Codes.forbidden, "owner credential required");
       return await this.#import(request);
+    }
+
+    if (path === "/attach") {
+      if (principal.kind !== "owner") return fail(403, Codes.forbidden, "owner credential required");
+      if (method === "POST") return await this.#attach(request);
+      if (method === "GET") {
+        const engine = await this.#openEngine();
+        return json({
+          id: this.#name,
+          attached: engine.attached?.() ?? [],
+          mounts: [...this.#mounts.entries()].map(([alias, mount]) => ({
+            alias,
+            peer: mount.peer,
+            writable: mount.writable,
+          })),
+        });
+      }
+      return fail(405, Codes.methodNotAllowed, "method not allowed");
+    }
+
+    if (path.startsWith("/attach/")) {
+      const rest = path.slice("/attach/".length).split("/");
+      const alias = rest[0] ?? "";
+      if (rest.length === 2 && rest[1] === "flush" && method === "POST") {
+        return await this.#flush(alias, request, principal);
+      }
+      if (rest.length === 1 && method === "DELETE") {
+        if (principal.kind !== "owner") return fail(403, Codes.forbidden, "owner credential required");
+        return await this.#detach(alias);
+      }
+      return fail(405, Codes.methodNotAllowed, "method not allowed");
     }
 
     if (path === "/wipe") {
@@ -450,6 +490,23 @@ export class Graph extends DurableObject<Env> {
     // write over the restored data. The queue makes this atomic with respect
     // to every query, so no request can be holding the handle we drop.
     const engine = await this.#openEngine();
+
+    // Compare-and-swap: a peer writing back says which bytes it mounted, and a
+    // store that has moved on refuses rather than losing what it did in the
+    // meantime. Only a caller that names a base can be checked; a plain import
+    // is a deliberate replacement.
+    const ifUnchanged = request.headers.get("x-durelate-if-unchanged");
+    if (ifUnchanged) {
+      const current = await sha256Bytes(await engine.exportImage());
+      if (current !== ifUnchanged) {
+        return fail(
+          409,
+          Codes.conflict,
+          "the store changed since it was mounted; re-attach and replay the writes",
+        );
+      }
+    }
+
     const format = engine.descriptor.snapshotFormat;
     if (engine.descriptor.restore === "restart") {
       return fail(
@@ -477,6 +534,7 @@ export class Graph extends DurableObject<Env> {
     await this.#engine?.close();
     this.#engine = undefined;
     this.#txs.clear();
+    this.#mounts.clear();
 
     // `deleteAll` drops the engine's tables and the audit ring together — and
     // the credentials, which must survive: a wipe empties the *data*, not the
@@ -494,6 +552,191 @@ export class Graph extends DurableObject<Env> {
     this.#foldedAt = 0;
     await this.#ensureSchema();
     return json({ id: this.#name, wiped: true });
+  }
+
+  /**
+   * Mount a peer's snapshot, by id, using a credential for the peer.
+   *
+   * The host does the reaching. DuckDB has no network and must not get one: the
+   * object fetches the peer's exported bytes and hands them to the engine as a
+   * file, so "two databases talking" is an egress decision made in the same
+   * place every other egress decision is made.
+   *
+   * The peer must be in this object's namespace, which in production means the
+   * same engine family. That is not a limitation of the wire but of the binding:
+   * an object is given the namespace that hosts it, and nothing else.
+   */
+  async #attach(request: Request): Promise<Response> {
+    const body = (await request.json().catch(() => null)) as {
+      peer?: unknown;
+      token?: unknown;
+      as?: unknown;
+      writable?: unknown;
+    } | null;
+    const peer = typeof body?.peer === "string" ? body.peer : "";
+    const token = typeof body?.token === "string" ? body.token : "";
+    if (!isGraphId(peer)) return fail(400, Codes.invalidRequest, "peer must be a database id");
+    if (token === "") return fail(400, Codes.invalidRequest, "token is required: a credential for the peer");
+    if (peer === this.#name) {
+      // Fetching the peer would queue behind this very request: one object, one
+      // queue, no second caller. Refusing is the only answer that terminates.
+      return fail(400, Codes.invalidRequest, "a database cannot mount itself");
+    }
+
+    // Checked before the peer is fetched, not after: an alias that is not a SQL
+    // identifier is a caller error, and a round trip does not make it truer.
+    const requested = typeof body?.as === "string" && body.as !== "" ? body.as : peer;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(requested)) {
+      return fail(
+        400,
+        Codes.invalidRequest,
+        "as must be a SQL identifier: a letter or underscore, then letters, digits or underscores",
+      );
+    }
+
+    const engine = await this.#openEngine();
+    if (!engine.descriptor.attach || !engine.attach) {
+      return fail(
+        501,
+        Codes.txUnsupported,
+        `the ${engine.descriptor.kind} engine cannot mount another database: it has one store and no ATTACH`,
+      );
+    }
+    const namespace = this.env.GRAPH;
+    if (!namespace) {
+      return fail(
+        501,
+        Codes.txUnsupported,
+        "this object was given no namespace binding, so it cannot reach a peer database",
+      );
+    }
+
+    const response = await namespace.get(namespace.idFromName(peer)).fetch("https://graph.internal/export", {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      return fail(
+        response.status,
+        Codes.invalidRequest,
+        `the peer refused its snapshot: ${(await response.text()).slice(0, 256)}`,
+      );
+    }
+    const format = response.headers.get("x-durelate-format");
+    if (format !== engine.descriptor.snapshotFormat) {
+      return fail(
+        400,
+        Codes.invalidRequest,
+        `the peer's snapshot is ${format ?? "unlabelled"}, and this engine mounts ${engine.descriptor.snapshotFormat}`,
+      );
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+
+    // Writing into another database is an owner-level act on *both* sides: the
+    // peer's `/import` requires its owner token, and this flag decides whether
+    // the engine opens the attachment read-only. A read credential can mount;
+    // it cannot write back.
+    const writable = body?.writable === true;
+    const alias = requested;
+
+    try {
+      const attached = await engine.attach(alias, bytes, { readOnly: !writable });
+      this.#mounts.set(attached.name, {
+        peer,
+        base: await sha256Bytes(bytes),
+        writable,
+      });
+      return json({
+        id: this.#name,
+        peer,
+        attached: attached.name,
+        tables: attached.tables,
+        bytes: bytes.length,
+        writable,
+      });
+    } catch (error) {
+      return fail(400, Codes.invalidRequest, String((error as Error)?.message ?? error));
+    }
+  }
+
+  /**
+   * Write an attachment's bytes back to the graph that owns them.
+   *
+   * This is the second half of "two databases talking": the mount gave this
+   * object a copy, the writes went into that copy, and now the copy goes home.
+   * The peer decides whether to accept it — it compares the hash it is given
+   * against its own bytes, so a mount that has gone stale cannot overwrite
+   * work done in the meantime.
+   */
+  async #flush(alias: string, request: Request, principal: Principal): Promise<Response> {
+    if (principal.kind === "data" && principal.mode !== "read_write") {
+      return fail(403, Codes.forbidden, "a read-only credential cannot write back to a peer");
+    }
+    const body = (await request.json().catch(() => null)) as { token?: unknown } | null;
+    const token = typeof body?.token === "string" ? body.token : "";
+    if (token === "") return fail(400, Codes.invalidRequest, "token is required: the peer's owner credential");
+
+    const engine = await this.#openEngine();
+    if (!engine.flush) {
+      return fail(501, Codes.txUnsupported, `the ${engine.descriptor.kind} engine cannot write an attachment back`);
+    }
+    const mount = this.#mounts.get(alias);
+    if (!mount) return fail(404, Codes.notFound, `no attached database named ${alias}`);
+    if (!mount.writable) {
+      return fail(400, Codes.invalidRequest, `${alias} was mounted read-only; mount it writable to write back`);
+    }
+    const namespace = this.env.GRAPH;
+    if (!namespace) {
+      return fail(501, Codes.txUnsupported, "this object was given no namespace binding, so it cannot reach a peer");
+    }
+
+    let bytes: Uint8Array;
+    try {
+      bytes = await engine.flush(alias);
+    } catch (error) {
+      return fail(400, Codes.invalidRequest, String((error as Error)?.message ?? error));
+    }
+
+    const response = await namespace.get(namespace.idFromName(mount.peer)).fetch("https://graph.internal/import", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/octet-stream",
+        "x-durelate-if-unchanged": mount.base,
+      },
+      body: bytes as unknown as BodyInit,
+    });
+    if (response.status === 409) {
+      return fail(
+        409,
+        Codes.conflict,
+        `the peer changed since ${alias} was mounted; detach, re-attach and replay the writes`,
+      );
+    }
+    if (!response.ok) {
+      return fail(
+        response.status,
+        Codes.invalidRequest,
+        `the peer refused the write-back: ${(await response.text()).slice(0, 256)}`,
+      );
+    }
+
+    mount.base = await sha256Bytes(bytes);
+    return json({ id: this.#name, peer: mount.peer, flushed: alias, bytes: bytes.length });
+  }
+
+  async #detach(alias: string): Promise<Response> {
+    const engine = await this.#openEngine();
+    if (!engine.detach) {
+      return fail(501, Codes.txUnsupported, `the ${engine.descriptor.kind} engine cannot mount another database`);
+    }
+    try {
+      const name = decodeURIComponent(alias);
+      await engine.detach(name);
+      this.#mounts.delete(name);
+      return json({ id: this.#name, detached: name });
+    } catch (error) {
+      return fail(404, Codes.notFound, String((error as Error)?.message ?? error));
+    }
   }
 
   // --- tokens --------------------------------------------------------------

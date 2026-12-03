@@ -66,6 +66,32 @@ function isRemote(path: string): boolean {
   return REMOTE_SCHEMES.test(path);
 }
 
+/**
+ * Give the glue a `location` it can read.
+ *
+ * Emscripten's preamble computes a script directory with `self.location.href`
+ * so it can resolve assets relative to the module. Nothing here is resolved
+ * that way — the module arrives already compiled, as a `CompiledWasm` binding —
+ * but the line runs anyway, and a deployed Worker has no `location` at all:
+ * `wrangler dev` papers over it with a build-time `define`, so the failure only
+ * appears in production ("Cannot read properties of undefined (reading
+ * 'href')"). Defining a harmless one costs nothing and removes the dependence
+ * on build configuration.
+ */
+function installLocation(): void {
+  const scope = globalThis as { location?: { href?: string } };
+  if (scope.location?.href) return;
+  try {
+    Object.defineProperty(globalThis, "location", {
+      value: { href: "file:///duckdb/duckdb-mvp.js" },
+      configurable: true,
+      writable: true,
+    });
+  } catch {
+    // A host that refuses the definition has a `location` already.
+  }
+}
+
 /** `FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS`. */
 const FILE_FLAG_NULL_IF_NOT_EXISTS = 1 << 7;
 
@@ -447,6 +473,7 @@ export class DuckDB {
 
   /** Instantiate the module. Cheap enough to do once per object, not per query. */
   static async create(options: { print?: (text: string) => void } = {}): Promise<DuckDB> {
+    installLocation();
     const files = new Files();
     const mod = await createDuckDB({
       print: options.print ?? (() => {}),
@@ -507,6 +534,45 @@ export class DuckDB {
   /** Run a statement, returning Arrow IPC bytes (empty when it has no result). */
   query(sql: string): Uint8Array {
     return this.#bytes("duckdb_web_query_run", [this.#connection, sql]);
+  }
+
+  /**
+   * Prepare a statement, returning the engine's statement id.
+   *
+   * Parameters are *bound*, never interpolated: the host hands DuckDB a JSON
+   * array and the engine fills the placeholders itself. A string parameter
+   * therefore cannot end a literal or a statement, which is the whole reason
+   * this exists rather than `String.replace` on the SQL text.
+   */
+  prepare(sql: string): number {
+    const response = callSRet(this.#mod, "duckdb_web_prepared_create", ["number", "string"], [
+      this.#connection,
+      sql,
+    ]);
+    if (response.status !== STATUS_SUCCESS) throw new DuckDBError(readString(this.#mod, response));
+    const statement = response.data;
+    dropResponse(this.#mod);
+    return statement;
+  }
+
+  /** Run a prepared statement with positional parameters, as Arrow IPC bytes. */
+  runPrepared(statement: number, params: unknown[]): Uint8Array {
+    return this.#bytes("duckdb_web_prepared_run", [
+      this.#connection,
+      statement,
+      JSON.stringify(params),
+    ]);
+  }
+
+  /** Release a prepared statement. Best effort: a closed connection has none. */
+  closePrepared(statement: number): void {
+    if (!this.#connection) return;
+    const response = callSRet(this.#mod, "duckdb_web_prepared_close", ["number", "number"], [
+      this.#connection,
+      statement,
+    ]);
+    dropResponse(this.#mod);
+    void response;
   }
 
   /**
@@ -725,6 +791,33 @@ export class DuckDB {
     this.#files.forget(path);
   }
 
+  /**
+   * The bytes this host currently holds for a path, or `undefined`.
+   *
+   * `snapshot` answers for the database this module opened; this answers for
+   * any other file in the same filesystem — an attached database, whose writes
+   * land in the same map and have to be handed back to whoever owns it.
+   */
+  image(path: string): Uint8Array | undefined {
+    const image = this.#files.images.get(path);
+    return image instanceof Uint8Array ? image : undefined;
+  }
+
+  /**
+   * Tear everything down so a different image can be opened in this instance.
+   *
+   * The module — and its linear memory — is the expensive part, so a restore
+   * keeps it and drops only what describes a database: the connection, the file
+   * images and any recorded misses. `restore` then supplies the new image and
+   * `open` reads it.
+   */
+  reset(): void {
+    this.close();
+    this.#files.images.clear();
+    this.#files.misses.length = 0;
+    this.#files.primary = null;
+  }
+
   /** Tear the connection down. */
   close(): void {
     if (!this.#connection) return;
@@ -755,24 +848,45 @@ export class DuckDB {
  * at all: there is no emscripten filesystem behind this module. Everything else
  * exists so that a statement reaching for a protocol this host does not serve
  * gets a message naming it, instead of a `TypeError` from inside wasm.
+ *
+ * The runtime is installed **once per isolate**, not once per module, and it
+ * dispatches on the module the glue passes as its first argument. It has to:
+ * `globalThis.DUCKDB_RUNTIME` is a single slot, so a runtime closed over one
+ * module's filesystem means the *last* module created in an isolate owns the
+ * file calls of every earlier one — two graphs in one isolate then write into
+ * each other's file map, and both snapshot something they never wrote.
  */
+const filesystems = new WeakMap<object, Files>();
+let runtimeInstalled = false;
+
 function installRuntime(mod: DuckDBWasmModule, files: Files): void {
-  const unsupported = (what: string) => () => {
-    failWith(mod, `duckdb: ${what} is not available in this host`);
+  filesystems.set(mod, files);
+  if (runtimeInstalled) return;
+  runtimeInstalled = true;
+
+  const filesOf = (module: unknown): Files => {
+    const found = filesystems.get(module as object);
+    if (!found) throw new Error("duckdb: no filesystem is registered for this module");
+    return found;
+  };
+  const unsupported = (what: string) => (module: unknown) => {
+    failWith(module as DuckDBWasmModule, `duckdb: ${what} is not available in this host`);
     return 0;
   };
+
   const runtime: Record<string, (...args: never[]) => unknown> = {
     testPlatformFeature: (_mod: unknown, feature: number) =>
       feature === 1 ? typeof BigInt64Array !== "undefined" : false,
     // Route every unregistered path to `openFile`, which can always answer.
     getDefaultDataProtocol: () => PROTOCOL_NODE_FS,
-    openFile: (_mod: unknown, fileId: number, flags: number) => files.open(mod, fileId, flags),
-    readFile: (_mod: unknown, fileId: number, ptr: number, bytes: number, location: number) =>
-      files.read(mod, fileId, ptr, bytes, location),
-    writeFile: (_mod: unknown, fileId: number, ptr: number, bytes: number, location: number) =>
-      files.write(mod, fileId, ptr, bytes, location),
-    truncateFile: (_mod: unknown, fileId: number, size: number) => {
-      files.truncate(mod, fileId, size);
+    openFile: (module: unknown, fileId: number, flags: number) =>
+      filesOf(module).open(module as DuckDBWasmModule, fileId, flags),
+    readFile: (module: unknown, fileId: number, ptr: number, bytes: number, location: number) =>
+      filesOf(module).read(module as DuckDBWasmModule, fileId, ptr, bytes, location),
+    writeFile: (module: unknown, fileId: number, ptr: number, bytes: number, location: number) =>
+      filesOf(module).write(module as DuckDBWasmModule, fileId, ptr, bytes, location),
+    truncateFile: (module: unknown, fileId: number, size: number) => {
+      filesOf(module).truncate(module as DuckDBWasmModule, fileId, size);
       return 0;
     },
     getLastFileModificationTime: () => 0,
@@ -785,15 +899,20 @@ function installRuntime(mod: DuckDBWasmModule, files: Files): void {
     createDirectory: () => {},
     // DuckDB decides "new database" versus "corrupt database" from this, so it
     // has to tell the truth: a path we hold nothing for does not exist yet.
-    checkFile: (_mod: unknown, ptr: number, len: number) =>
-      files.images.has(new TextDecoder().decode(mod.HEAPU8.subarray(ptr, ptr + len))),
+    checkFile: (module: unknown, ptr: number, len: number) => {
+      const name = new TextDecoder().decode(
+        (module as DuckDBWasmModule).HEAPU8.subarray(ptr, ptr + len),
+      );
+      return filesOf(module).images.has(name);
+    },
     listDirectoryEntries: () => false,
     // DuckDB globs a path before reading it, even an exact one. Every file this
     // host holds is a flat name, so the answer is "the ones that match", and the
     // C++ collects them through `duckdb_web_fs_glob_add_path`.
-    glob: (_mod: unknown, ptr: number, len: number) => {
+    glob: (module: unknown, ptr: number, len: number) => {
+      const mod = module as DuckDBWasmModule;
       const pattern = new TextDecoder().decode(mod.HEAPU8.subarray(ptr, ptr + len));
-      for (const name of files.images.keys()) {
+      for (const name of filesOf(module).images.keys()) {
         if (name === pattern || (pattern.includes("*") && name.startsWith(pattern.split("*")[0]!))) {
           mod.ccall("duckdb_web_fs_glob_add_path", null, ["string"], [name]);
         }
@@ -802,8 +921,9 @@ function installRuntime(mod: DuckDBWasmModule, files: Files): void {
     },
     callScalarUDF: unsupported("a scalar UDF"),
     moveFile: unsupported("moving a file"),
-    removeFile: (_mod: unknown, ptr: number, len: number) => {
-      files.forget(new TextDecoder().decode(mod.HEAPU8.subarray(ptr, ptr + len)));
+    removeFile: (module: unknown, ptr: number, len: number) => {
+      const mod = module as DuckDBWasmModule;
+      filesOf(module).forget(new TextDecoder().decode(mod.HEAPU8.subarray(ptr, ptr + len)));
     },
     removeDirectory: unsupported("removing a directory"),
   };

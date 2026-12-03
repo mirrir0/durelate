@@ -4,7 +4,7 @@ var DuckDB = (() => {
         var Module = moduleArg;
         var ENVIRONMENT_IS_WEB = !!globalThis.window;
         var ENVIRONMENT_IS_WORKER = !!globalThis.WorkerGlobalScope;
-        var ENVIRONMENT_IS_NODE = globalThis.process?.versions?.node && globalThis.process?.type != "renderer";
+        var ENVIRONMENT_IS_NODE = false;
         var thisProgram = "./this.program";
         var quit_ = (status, toThrow) => {
             throw toThrow

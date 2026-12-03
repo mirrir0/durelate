@@ -51,6 +51,8 @@ export const PGLITE: EngineDescriptor = {
   // requests, so `BEGIN` … `COMMIT` across two HTTP calls works.
   transactions: true,
   restore: "restart",
+  // Postgres could, with `ATTACH`-equivalent FDWs, but this build ships none.
+  attach: false,
 };
 
 /** The trampolines `scripts/pglite-callbacks.mjs` precompiles. */

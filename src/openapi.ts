@@ -472,6 +472,61 @@ export const openapi = (origin: string) => ({
         responses: { "200": ok("restored, with the pre-image's id"), ...errors },
       },
     },
+    "/graphs/{id}/attach": {
+      post: {
+        summary: "Mount another database's snapshot (owner)",
+        description:
+          "The object fetches the peer's snapshot itself — egress belongs to the host, never to the " +
+          "engine — and mounts it beside its own store. `writable: true` mounts it read-write, and " +
+          "`POST /graphs/{id}/attach/{name}/flush` writes the result back to the peer. The peer must " +
+          "be hosted by the same engine Worker, because an object is given the namespace that hosts " +
+          "it and nothing else.",
+        security: [{ owner: [] }],
+        parameters: [idPath],
+        requestBody: jsonBody({
+          type: "object",
+          required: ["peer", "token"],
+          properties: {
+            peer: { type: "string", description: "the peer's database id" },
+            token: { type: "string", description: "a credential for the peer: `dk_` to read, `ok_` to write" },
+            as: { type: "string", description: "the alias to mount it under; defaults to the peer id" },
+            writable: { type: "boolean", description: "mount read-write (requires the peer's owner token)" },
+          },
+        }),
+        responses: { "200": ok("attached alias, tables, bytes"), ...errors },
+      },
+      get: {
+        summary: "The mounted peers (owner)",
+        security: [{ owner: [] }],
+        parameters: [idPath],
+        responses: { "200": ok("attached aliases and mounts"), ...errors },
+      },
+    },
+    "/graphs/{id}/attach/{name}": {
+      delete: {
+        summary: "Unmount a peer (owner)",
+        security: [{ owner: [] }],
+        parameters: [idPath, { name: "name", in: "path", required: true, schema: { type: "string" } }],
+        responses: { "200": ok("detached"), ...errors },
+      },
+    },
+    "/graphs/{id}/attach/{name}/flush": {
+      post: {
+        summary: "Write an attachment back to its owner (owner)",
+        description:
+          "Sends the mounted bytes to the peer's import route with a compare-and-swap on the hash it " +
+          "was mounted from: if the peer changed in the meantime the write is refused with `409` " +
+          "rather than overwriting it.",
+        security: [{ owner: [] }],
+        parameters: [idPath, { name: "name", in: "path", required: true, schema: { type: "string" } }],
+        requestBody: jsonBody({
+          type: "object",
+          required: ["token"],
+          properties: { token: { type: "string", description: "the peer's owner token" } },
+        }),
+        responses: { "200": ok("flushed"), ...errors },
+      },
+    },
     "/graphs/{id}/snapshots": {
       get: {
         summary: "Snapshot history (owner)",
