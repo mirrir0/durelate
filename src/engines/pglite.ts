@@ -64,6 +64,7 @@ export const PGLITE: EngineDescriptor = {
   // Postgres could, with `ATTACH`-equivalent FDWs, but this build ships none.
   attach: false,
   federate: false,
+  quack: false,
 };
 
 /** The trampolines `scripts/pglite-callbacks.mjs` precompiles. */

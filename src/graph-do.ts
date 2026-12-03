@@ -65,6 +65,16 @@ const TOKEN_PREFIX = "token:";
 const ENGINE_KEY = "engine";
 
 /**
+ * The token this object's quack server expects from a peer.
+ *
+ * Generated once and kept in the object: a peer needs it to attach, and rotating
+ * it would silently break every existing link. It is not a durelate credential —
+ * it never leaves the quack protocol, and the server checks it inside the
+ * protocol rather than at the boundary.
+ */
+const QUACK_TOKEN_KEY = "quack_token";
+
+/**
  * Fold the WAL once the store has grown this much since the last fold.
  *
  * A byte budget rather than a commit count: one `UNWIND` can write a thousand
@@ -214,6 +224,15 @@ export class Graph extends DurableObject<Env> {
 
     if (!isValidGraphName(this.#name)) {
       return fail(400, Codes.invalidRequest, "invalid graph id");
+    }
+
+    // Quack authenticates inside its own protocol, so this route is deliberately
+    // not behind the graph's credentials: a peer presents the quack token, and a
+    // wrong one is refused by the server in the protocol's own vocabulary. The
+    // body is opaque here — nothing above the extension parses it.
+    if (url.pathname === "/quack") {
+      if (request.method !== "POST") return fail(405, Codes.methodNotAllowed, "method not allowed");
+      return await this.#quack(request);
     }
 
     const auth = await this.#authenticate(request);
@@ -367,6 +386,28 @@ export class Graph extends DurableObject<Env> {
         return await this.#apply(alias, request, principal);
       }
       return fail(405, Codes.methodNotAllowed, "method not allowed");
+    }
+
+    if (path === "/peer") {
+      if (method === "POST") return await this.#peerAttach(request, principal);
+      if (method === "GET") {
+        const engine = await this.#openEngine();
+        return json({ id: this.#name, peers: engine.peers?.() ?? [], quack: engine.descriptor.quack });
+      }
+      return fail(405, Codes.methodNotAllowed, "method not allowed");
+    }
+
+    if (path.startsWith("/peer/")) {
+      const rest = path.slice("/peer/".length).split("/");
+      const alias = decodeURIComponent(rest[0] ?? "");
+      if (rest.length === 1 && method === "DELETE") return await this.#peerDetach(alias, principal);
+      return fail(405, Codes.methodNotAllowed, "method not allowed");
+    }
+
+    if (path === "/quack/token") {
+      if (method !== "GET") return fail(405, Codes.methodNotAllowed, "method not allowed");
+      if (principal.kind !== "owner") return fail(403, Codes.forbidden, "owner credential required");
+      return json({ id: this.#name, token: await this.#quackToken() });
     }
 
     if (path.startsWith("/relation/")) {
@@ -1137,6 +1178,88 @@ export class Graph extends DurableObject<Env> {
         );
       }
     }
+  }
+
+  // --- peers (quack) -------------------------------------------------------
+
+  /**
+   * Answer one quack request.
+   *
+   * The body is the protocol; nothing here reads it. The token is the object's
+   * own, and the server inside the extension compares it with what the peer
+   * presented, so a wrong token is refused in the protocol's vocabulary.
+   */
+  async #quack(request: Request): Promise<Response> {
+    const engine = await this.#openEngine();
+    if (!engine.descriptor.quack || !engine.quackHandle) {
+      return fail(501, Codes.methodNotAllowed, `the ${engine.descriptor.kind} engine cannot serve quack`);
+    }
+    const body = new Uint8Array(await request.arrayBuffer());
+    const peer = request.headers.get("cf-connecting-ip") ?? "unknown";
+    const response = await engine.quackHandle(body, peer, await this.#quackToken());
+    return new Response(response, {
+      status: 200,
+      headers: { "content-type": "application/vnd.duckdb" },
+    });
+  }
+
+  /** The token this object's quack server expects. Generated once, then stable. */
+  async #quackToken(): Promise<string> {
+    const stored = await this.ctx.storage.get<string>(QUACK_TOKEN_KEY);
+    if (stored) return stored;
+    const bytes = crypto.getRandomValues(new Uint8Array(24));
+    const token = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    await this.ctx.storage.put(QUACK_TOKEN_KEY, token);
+    return token;
+  }
+
+  /**
+   * Attach another database as a live catalog over quack.
+   *
+   * A link, not a mount: nothing is copied, and nothing is written back. The
+   * peer's catalog answers the statements, so a write here is a write there.
+   */
+  async #peerAttach(request: Request, principal: Principal): Promise<Response> {
+    if (principal.kind !== "owner") return fail(403, Codes.forbidden, "owner credential required");
+    const engine = await this.#openEngine();
+    if (!engine.descriptor.quack || !engine.peerAttach) {
+      return fail(501, Codes.methodNotAllowed, `the ${engine.descriptor.kind} engine cannot attach a peer`);
+    }
+    const body = (await request.json()) as {
+      alias?: unknown;
+      url?: unknown;
+      token?: unknown;
+      headers?: unknown;
+    };
+    const alias = typeof body.alias === "string" ? body.alias : "";
+    const url = typeof body.url === "string" ? body.url : "";
+    const token = typeof body.token === "string" ? body.token : "";
+    const headers: Record<string, string> = {};
+    if (body.headers && typeof body.headers === "object") {
+      for (const [name, value] of Object.entries(body.headers as Record<string, unknown>)) {
+        if (typeof value === "string") headers[name] = value;
+      }
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) {
+      return fail(400, Codes.invalidRequest, "alias must be a SQL identifier");
+    }
+    if (!url.startsWith("quack:")) return fail(400, Codes.invalidRequest, "url must be a quack: URL");
+    if (token.length < 4) return fail(400, Codes.invalidRequest, "token is required");
+    try {
+      await engine.peerAttach(alias, url, token, headers);
+    } catch (error) {
+      return fail(502, Codes.notFound, String((error as Error)?.message ?? error));
+    }
+    return json({ id: this.#name, alias, url });
+  }
+
+  /** Drop a peer. Nothing is written back — the peer already has the writes. */
+  async #peerDetach(alias: string, principal: Principal): Promise<Response> {
+    if (principal.kind !== "owner") return fail(403, Codes.forbidden, "owner credential required");
+    const engine = await this.#openEngine();
+    if (!engine.peerDetach) return fail(501, Codes.methodNotAllowed, "this engine has no peers");
+    await engine.peerDetach(alias);
+    return json({ id: this.#name, detached: alias });
   }
 
   async #attach(request: Request): Promise<Response> {

@@ -48,6 +48,7 @@ export const RELATE: EngineDescriptor = {
   // Relate is one graph per store; there is no second store to mount.
   attach: false,
   federate: false,
+  quack: false,
 };
 
 /** The engine's envelope, as the host's result. */

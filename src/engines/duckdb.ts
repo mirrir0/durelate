@@ -65,6 +65,9 @@ export const DUCKDB: EngineDescriptor = {
   restore: "in-place",
   attach: true,
   federate: true,
+  // A peer is the other database's own catalog, reachable through quack, so a
+  // write here lands there during the statement rather than as a diff afterwards.
+  quack: true,
 };
 
 /** The name DuckDB opens the graph's own file under. Constant across graphs. */
@@ -256,6 +259,15 @@ export class DuckdbEngine implements GraphEngine {
    * must never reach a snapshot or a fold: the peer owns the data.
    */
   #catalogs = new Set<string>();
+  /**
+   * Aliases attached over quack, and the token each one expects.
+   *
+   * A third kind of link, and the only writable one. A mount is a copy: bytes
+   * arrive, work happens, bytes go back. A federated catalog holds rows this
+   * object was handed, read-only. A quack peer is the peer's own catalog, with a
+   * transaction manager behind it, so a write lands there during the statement.
+   */
+  #peers = new Map<string, { token: string }>();
   #scratch = 0;
 
   private constructor(sql: SqlStorage) {
@@ -341,6 +353,19 @@ export class DuckdbEngine implements GraphEngine {
     return await this.#run(statement, params);
   }
 
+  /**
+   * Whether this statement can reach another object over quack.
+   *
+   * Such a statement must run on the entry point that may suspend: the transport
+   * blocks on a peer's response, and only a JSPI-wrapped export may do that. The
+   * test is deliberately blunt — with a peer attached, every statement takes the
+   * asynchronous path, because a `COMMIT` has to be able to flush a remote write
+   * and a plain `BEGIN` is what starts one.
+   */
+  #reachesPeer(statement: string): boolean {
+    return statement.includes("quack:") || this.#peers.size > 0;
+  }
+
   async script(statement: string, params: string | null, options: QueryOptions): Promise<EngineResult[]> {
     const results: EngineResult[] = [];
     for (const one of splitStatements(statement)) {
@@ -368,7 +393,15 @@ export class DuckdbEngine implements GraphEngine {
     try {
       const db = await this.#ensure();
       const values = this.#bindings(params);
-      const ipc = values.length === 0 ? db.query(statement) : this.#prepared(db, statement, values);
+      // A statement that may reach a peer goes through the suspending entry point;
+      // everything else stays on the synchronous one, which is faster and cannot
+      // fail for a reason that only a network statement has.
+      const ipc =
+        values.length > 0
+          ? this.#prepared(db, statement, values)
+          : this.#reachesPeer(statement)
+            ? await db.queryAsync(statement)
+            : db.query(statement);
       const decoded = decodeArrow(ipc);
       // A statement that returns must already be durable. DuckDB's own write
       // path ends in an in-memory file image, and an object that is evicted
@@ -804,10 +837,68 @@ export class DuckdbEngine implements GraphEngine {
     return document;
   }
 
+  // --- peers ---------------------------------------------------------------
+
+  /**
+   * Attach another database as a live catalog over quack.
+   *
+   * This is not a mount and not a federated catalog. A mount copies bytes in and
+   * sends changed bytes back; a federated catalog holds rows this object was
+   * handed and cannot be written. A peer is the other object's own catalog, with
+   * its own transaction manager, so a write here happens there — during the
+   * statement, inside the same transaction.
+   */
+  async peerAttach(alias: string, url: string, token: string, headers: Record<string, string> = {}): Promise<void> {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) throw new Error(`duckdb: ${alias} is not a usable alias`);
+    if (this.#peers.has(alias)) throw new Error(`duckdb: ${alias} is already a peer`);
+    const db = await this.#ensure();
+    // The token travels in the protocol; quack reads it from a secret, not the URL.
+    // Extra headers go the same way, which is how a shared host addresses one
+    // object: quack always posts to `/quack` and carries nothing else.
+    const extra = Object.entries(headers)
+      .map(([name, value]) => `'${name.replaceAll("'", "''")}': '${value.replaceAll("'", "''")}'`)
+      .join(", ");
+    const options = [`TOKEN '${token.replaceAll("'", "''")}'`];
+    if (extra) options.push(`EXTRA_HTTP_HEADERS MAP {${extra}}`);
+    db.query(`CREATE SECRET ${quoteIdent(`durelate_${alias}`)} (TYPE quack, ${options.join(", ")})`);
+    try {
+      await db.queryAsync(`ATTACH '${url}' AS ${quoteIdent(alias)}`);
+    } catch (error) {
+      this.#peers.delete(alias);
+      throw error;
+    }
+    this.#peers.set(alias, { token });
+  }
+
+  /** Drop a peer. Nothing is written back: the peer already has the writes. */
+  async peerDetach(alias: string): Promise<void> {
+    if (!this.#peers.delete(alias)) return;
+    const db = await this.#ensure();
+    await db.queryAsync(`DETACH ${quoteIdent(alias)}`);
+  }
+
+  /** The peers this object is attached to. */
+  peers(): { alias: string }[] {
+    return [...this.#peers.keys()].map((alias) => ({ alias }));
+  }
+
+  /**
+   * Answer one quack protocol request.
+   *
+   * The bytes are the extension's; nothing here parses them. The server validates
+   * the client's token itself, so a caller that arrives with the wrong one is
+   * turned away inside the protocol rather than by the host.
+   */
+  async quackHandle(request: Uint8Array, peer: string, token: string): Promise<Uint8Array> {
+    const db = await this.#ensure();
+    return db.quackHandle(request, peer, token);
+  }
+
   async close(): Promise<void> {
     this.#txs.clear();
     this.#attached.clear();
     this.#catalogs.clear();
+    this.#peers.clear();
     this.#db?.close();
     this.#db = undefined;
   }

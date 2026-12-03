@@ -83,6 +83,7 @@ export const SQLITE: EngineDescriptor = {
   // mount.
   attach: false,
   federate: false,
+  quack: false,
 };
 
 const WRITE_KEYWORD =

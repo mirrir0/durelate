@@ -67,6 +67,16 @@ export interface EngineDescriptor {
    * host answers `501`.
    */
   federate: boolean;
+  /**
+   * Whether the engine can serve quack, and attach a peer over it.
+   *
+   * A different question from {@link federate}, and a stronger answer. A
+   * federated link copies rows in and applies a diff after the statement; a
+   * quack peer is the other database's own catalog with its transaction manager
+   * behind it, so a write happens there during the statement and a rollback
+   * reaches it.
+   */
+  quack: boolean;
 }
 
 /**
@@ -229,6 +239,26 @@ export interface GraphEngine {
    * whoever owns them. The host ships them; the engine never does.
    */
   flush?(name: string): Promise<Uint8Array>;
+
+  /**
+   * Attach another database as a live catalog over quack.
+   *
+   * Only where {@link quack} is set. A mount copies bytes; a federated catalog
+   * holds rows this object was handed. A peer is the other object's own catalog,
+   * so a statement here can write there, and a rollback reaches it.
+   */
+  peerAttach?(alias: string, url: string, token: string, headers?: Record<string, string>): Promise<void>;
+  /** Drop a peer. Nothing is written back: the peer already has the writes. */
+  peerDetach?(alias: string): Promise<void>;
+  /** The peers currently attached, if the engine has any. */
+  peers?(): { alias: string }[];
+  /**
+   * Answer one quack protocol request, returning the response bytes.
+   *
+   * The host carries the bytes and never parses them; the extension owns the
+   * protocol and checks the peer's token itself.
+   */
+  quackHandle?(request: Uint8Array, peer: string, token: string): Promise<Uint8Array>;
 
   /** Unmount an attachment. Only meaningful where {@link attach} exists. */
   detach?(name: string): Promise<void>;

@@ -168,6 +168,26 @@ async function route(
 ): Promise<Response> {
   const method = request.method;
 
+  // --- Quack -------------------------------------------------------------
+  // Quack's client posts to `/quack` on the host it was given, and carries no
+  // graph in the URL. The graph arrives in a header the client's secret adds
+  // (EXTRA_HTTP_HEADERS), which is why no part of quack had to be changed to
+  // address one object. The body is opaque: it goes to the object untouched.
+  if (url.pathname === "/quack") {
+    if (method !== "POST") return fail(405, Codes.methodNotAllowed, "method not allowed");
+    const id = request.headers.get("x-durelate-graph") ?? "";
+    if (!id) return fail(400, Codes.invalidRequest, "x-durelate-graph is required");
+    const body = await request.arrayBuffer();
+    return await forward(env, id, "/quack", {
+      method: "POST",
+      headers: {
+        "content-type": "application/vnd.duckdb",
+        "cf-connecting-ip": request.headers.get("cf-connecting-ip") ?? "",
+      },
+      body,
+    });
+  }
+
   // --- Query API v2 ------------------------------------------------------
   if (segments[0] === "db" && segments[1] && segments[2] === "query" && segments[3] === "v2") {
     return handleV2(request, env, segments[1], segments.slice(4));
@@ -287,6 +307,39 @@ async function route(
           });
         }
         return fail(405, Codes.methodNotAllowed, "method not allowed");
+      }
+
+      case "peer": {
+        // A quack peer: the other object's own catalog, attached as a live link.
+        // Unlike a mount nothing is copied, and unlike a federated catalog the
+        // statements run there, so a write happens during the statement.
+        if (segments.length === 3) {
+          if (method === "POST" || method === "GET") {
+            return forward(env, id, "/peer", {
+              method,
+              headers: { ...authHeader(request), "content-type": "application/json" },
+              ...(method === "POST" ? { body: await request.text() } : {}),
+            });
+          }
+          return fail(405, Codes.methodNotAllowed, "method not allowed");
+        }
+        if (segments.length === 4 && method === "DELETE") {
+          return forward(env, id, `/peer/${encodeURIComponent(segments[3]!)}`, {
+            method: "DELETE",
+            headers: authHeader(request),
+          });
+        }
+        return fail(405, Codes.methodNotAllowed, "method not allowed");
+      }
+
+      case "quack": {
+        // The token a peer must present, for this object to serve. Never the
+        // protocol itself: that arrives at the root as `POST /quack`, because
+        // quack's client posts to a fixed path on the host it was given.
+        if (segments.length === 4 && segments[3] === "token" && method === "GET") {
+          return forward(env, id, "/quack/token", { headers: authHeader(request) });
+        }
+        return fail(404, Codes.notFound, "not found");
       }
 
       case "federate": {
