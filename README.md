@@ -462,6 +462,10 @@ object that restarts has to be told to attach again.
 `examples/federation/` runs the whole thing — a warehouse, a social graph and an
 analytics database, joined in one statement and written back to both.
 
+`examples/four-engines/` is the wider version: one DuckDB database reading all
+four engines at once — a graph, Postgres, SQLite and another DuckDB — joined in a
+single statement and written back to each in the form that store understands.
+
 ### Comparison
 
 | | `relate` | `pglite` | `sqlite` | `duckdb` |

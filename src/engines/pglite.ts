@@ -24,6 +24,9 @@
  *    the source commits and the checksum.
  */
 
+// Side effect first: it removes the Node tell before PGlite's glue is evaluated.
+// The order of these two imports is the fix, not an accident.
+import "./pglite-node-hide.ts";
 import { PGlite } from "@electric-sql/pglite";
 import pgliteWasm from "../pglite-wasm/pglite.wasm";
 import initdbWasm from "../pglite-wasm/initdb.wasm";

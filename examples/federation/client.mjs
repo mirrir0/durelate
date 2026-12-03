@@ -109,6 +109,40 @@ export class Durelate {
     });
   }
 
+  /**
+   * The token this graph's quack server expects.
+   *
+   * Generated once and kept in the object. It is not a durelate credential: it
+   * never leaves the quack protocol.
+   */
+  async quackToken(graph) {
+    return (await this.#call(`/graphs/${graph.id}/quack/token`, { token: graph.token })).token;
+  }
+
+  /**
+   * Attach another DuckDB database as a live catalog over quack.
+   *
+   * A mount copies bytes and a federated link copies rows; a peer copies nothing
+   * and sends the statement, so a write lands there while it runs. `headers`
+   * carries whatever the host needs to route the request — for durelate, the
+   * graph id, because quack's client always posts to `/quack`.
+   */
+  async peer(graph, { alias, url, token, headers }) {
+    return await this.#call(`/graphs/${graph.id}/peer`, {
+      method: "POST",
+      body: { alias, url, token, ...(headers === undefined ? {} : { headers }) },
+      token: graph.token,
+    });
+  }
+
+  async peers(graph) {
+    return (await this.#call(`/graphs/${graph.id}/peer`, { token: graph.token })).peers;
+  }
+
+  async unpeer(graph, alias) {
+    return await this.#call(`/graphs/${graph.id}/peer/${alias}`, { method: "DELETE", token: graph.token });
+  }
+
   /** Delete a graph and everything it holds. */
   async destroy(graph) {
     return await this.#call(`/graphs/${graph.id}`, { method: "DELETE", token: graph.token });
