@@ -52,8 +52,7 @@ with it), and 3 MB less to download.
 `src/duckdb-wasm/bindings.ts` drives the module in-thread: `open`, `query`
 (Arrow IPC out), SQL errors as messages, and a filesystem shim in which DuckDB
 reads and writes the database through the host's own map of buffers. A snapshot
-is a file set — the database plus its write-ahead log, checkpointed so the log
-is empty — and it round-trips, repeatedly.
+is one file — the database, checkpointed — and it round-trips, repeatedly.
 
 Measured in workerd (20 000 rows, `id BIGINT` + `name VARCHAR`):
 
@@ -84,6 +83,42 @@ it.
 The cost is the page cache and readahead DuckDB would otherwise keep in wasm.
 The numbers above say it is not a problem at this scale; it is worth measuring
 again against a few hundred megabytes, where page-cache reuse matters more.
+
+## ATTACH
+
+What works: `ATTACH ':memory:'`, and `ATTACH '<path>'` for a database whose bytes
+the host has registered — read-only or read-write, with cross-database joins
+(`SELECT ... FROM a.t, b.u`). That is the only useful form here, and it is the
+one a host wants: **the host owns egress, DuckDB owns bytes**. A control plane
+that fetches another graph's snapshot from object storage can hand it over and a
+query can join across both, with no network in the database at all.
+
+What does not work, and why it is not a configuration problem:
+
+| statement | failure |
+|---|---|
+| `ATTACH 'https://…'` | `requires the extension httpfs to be loaded` |
+| `read_parquet('https://…')` | same |
+| `INSTALL httpfs` | downloads `wasm_mvp/httpfs.duckdb_extension` and fails: dynamic loading is off |
+| `ATTACH 'postgres://…'` | `database does not exist` — no scanner extension |
+
+Three independent reasons, each fatal on its own:
+
+1. **No transport.** This build's HTTP client (`lib/src/http_wasm.cc`) drives
+   `XMLHttpRequest`, which does not exist in workerd. Workers have `fetch` and
+   `connect()`, but those are host APIs — wasm cannot call them, and the
+   extension expects POSIX sockets.
+2. **No scanner extensions.** The build carries `json` and `autocomplete` only.
+   `postgres_scanner`, `sqlite_scanner`, `mysql_scanner`, `iceberg` and
+   `ducklake` are not compiled in.
+3. **No dynamic loading.** `DUCKDB_WASM_LOADABLE_EXTENSIONS` is off, and turning
+   it on means `FILESYSTEM=1` plus `MAIN_MODULE`, i.e. an emscripten filesystem
+   and a different linking model — a different build, not a flag.
+
+Writing to an attached database aborts the module (`Aborted()` with no message),
+so attached databases are read-only in practice even when attached read-write.
+That is arguably the right answer for this host: one Durable Object is the single
+writer for its graph, and a second writable attachment would be a second writer.
 
 ## Debugging notes
 

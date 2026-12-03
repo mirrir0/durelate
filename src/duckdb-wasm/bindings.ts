@@ -214,13 +214,15 @@ class Files {
       failWith(mod, `duckdb: unknown file id ${fileId}`);
       return 0;
     }
-    // The existence probe must answer "no such file": the page buffer caches
-    // the first handle it is given for a path, so answering this one would pin
-    // a read-only handle for the file DuckDB is about to write.
-    if (flags & FILE_FLAG_NULL_IF_NOT_EXISTS) return 0;
-
     let image = this.images.get(path);
     if (!image) {
+      // The existence probe answers "no such file" only when there is none:
+      // DuckDB asks this before deciding to create a database, and a lie in the
+      // other direction ("exists") makes it refuse the file as corrupt. This
+      // used to be unconditional, because the page buffer pinned the first
+      // handle it was given for a path — but the page buffer is bypassed
+      // (`useDirectIO`), so a read-only handle no longer sticks.
+      if (flags & FILE_FLAG_NULL_IF_NOT_EXISTS) return 0;
       // A database DuckDB has never seen starts from the blank image: a
       // zero-byte file is "exists but is not a valid database" to DuckDB, and
       // nothing in this build lets it initialise one itself. Scratch files —
@@ -391,12 +393,26 @@ export class DuckDB {
   snapshot(): Record<string, Uint8Array> {
     this.query("CHECKPOINT");
     this.flush();
-    return Object.fromEntries(this.#files.images);
+    // Only the database file. The write-ahead log is a checkpoint artefact and
+    // after a checkpoint it holds nothing — and shipping it is actively harmful:
+    // a restored log that "exists" sends DuckDB down a replay path that ends in
+    // `Aborted()` from inside wasm.
+    const primary = this.#files.primary;
+    const image = primary ? this.#files.images.get(primary) : undefined;
+    return primary && image ? { [primary]: image } : {};
   }
 
-  /** Hand back a file set from {@link snapshot} for the next {@link open}. */
+  /**
+   * Hand back a file set from {@link snapshot} for the next {@link open}.
+   *
+   * Scratch files are ignored: a snapshot carries the database, and letting a
+   * restored write-ahead log exist makes DuckDB try to replay it.
+   */
   restore(files: Record<string, Uint8Array>): void {
-    for (const [name, bytes] of Object.entries(files)) this.#files.images.set(name, bytes);
+    for (const [name, bytes] of Object.entries(files)) {
+      if (name.endsWith(".wal")) continue;
+      this.#files.images.set(name, bytes);
+    }
   }
 
   /** Flush buffered writes into the file image. */

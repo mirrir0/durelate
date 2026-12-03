@@ -40,10 +40,9 @@ describe("duckdb wasm", () => {
       const files = first.snapshot();
       first.close();
 
-      expect(Object.keys(files)).toContain("graph.duckdb");
-      // A checkpointed snapshot has nothing left in the log, which is what makes
-      // the file set self-contained.
-      expect(files["graph.duckdb.wal"]?.byteLength ?? 0).toBeLessThan(512);
+      // One file: the checkpoint folded the log into the database, so there is
+      // nothing left for the log to hold.
+      expect(Object.keys(files)).toEqual(["graph.duckdb"]);
       expect(files["graph.duckdb"]!.byteLength).toBeGreaterThan(12288);
 
       const second = await DuckDB.create();
@@ -83,6 +82,35 @@ describe("duckdb wasm", () => {
       [2, "grace"],
     ]);
     third.close();
+  });
+
+  it("attaches another database whose bytes the host supplies", { timeout: 120_000 }, async () => {
+    // The only form of ATTACH this build can do: not a URL, but a file the host
+    // fetched and handed over. That is enough for cross-graph queries, where the
+    // control plane owns egress and DuckDB owns nothing but the bytes.
+    const other = await DuckDB.create();
+    other.open("other.duckdb");
+    other.query("CREATE TABLE planet (name VARCHAR)");
+    other.query("INSERT INTO planet VALUES ('mars'), ('venus')");
+    const otherFiles = other.snapshot();
+    other.close();
+
+    const db = await DuckDB.create();
+    db.open("graph.duckdb");
+    db.query("CREATE TABLE person (name VARCHAR)");
+    db.query("INSERT INTO person VALUES ('ada')");
+    db.restore(otherFiles);
+
+    db.query("ATTACH 'other.duckdb' AS other (READ_ONLY)");
+    const { names, rows } = decode(
+      db.query("SELECT p.name AS person, o.name AS planet FROM person p, other.planet o ORDER BY o.name"),
+    );
+    expect(names).toEqual(["person", "planet"]);
+    expect(rows).toEqual([
+      ["ada", "mars"],
+      ["ada", "venus"],
+    ]);
+    db.close();
   });
 
   it("reports a SQL error as a message, not a crash", { timeout: 120_000 }, async () => {
