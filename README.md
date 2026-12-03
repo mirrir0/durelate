@@ -1,8 +1,10 @@
 # DuRelate
 
-Serverless relational and graph databases on Cloudflare. One Durable Object per
-database, three engines, one HTTP wire, snapshots archived in D1 and mirrored in
-R2.
+DuRelate runs relational and graph databases on Cloudflare. Each database lives
+in its own Durable Object, and one of three engines answers its queries: Relate
+for Cypher graphs, PostgreSQL 18 for relational data, or SQLite for relational
+data that can use the object's own storage. Every database speaks the same HTTP
+wire, and every snapshot is archived in D1 and mirrored in R2.
 
 | engine | kind | what runs |
 |---|---|---|
@@ -11,8 +13,8 @@ R2.
 | `sqlite` | relational (SQLite) | the Durable Object's own storage |
 
 The engine is chosen when a database is created and never changes. Everything
-else — ids, credentials, caps, audit, snapshots, the wire — is the same for all
-three.
+around it is the same for all three: ids and credentials, caps and audit,
+snapshots and the wire.
 
 **Contents**
 
@@ -51,10 +53,10 @@ never changes.
        relate wasm        PostgreSQL 18.3      object SQLite
 ```
 
-One Worker per engine is a bundle constraint, not a preference: Relate's wasm is
-3.1 MB gzipped, PGlite's assets ~7 MB, DuckDB's module 6.3 MB — and a Worker
-script is one bundle, so co-hosting makes every engine pay for every other
-engine's cold start.
+One Worker per engine is a bundle constraint rather than a preference. Relate's
+wasm is 3.1 MB gzipped, PGlite's assets about 7 MB and DuckDB's module 6.3 MB. A
+Worker script is a single bundle, so co-hosting them would make every engine pay
+for every other engine's cold start.
 
 ```sh
 pnpm install
@@ -68,8 +70,8 @@ from any machine, including CI where nothing but a Cloudflare token exists.
 
 For local work, `pnpm dev` runs **one** script (`src/workers/all.ts`) that
 registers all three engines and a single `GRAPH` namespace, on
-`127.0.0.1:8787` with `ADMIN_TOKEN=local-operator-token`. Same routing code, one
-binding instead of four.
+`127.0.0.1:8787` with `ADMIN_TOKEN=local-operator-token`. The routing code is the
+same; there is one binding instead of four.
 
 ## Quickstart
 
@@ -138,22 +140,23 @@ DURELATE_URL=$BASE node scripts/social-graph.mjs --id g_… --token ok_…
 
 ## Concepts
 
-**Database.** The unit of everything: one Durable Object, one id, one set of
-credentials, one snapshot history. The HTTP API calls it a *graph*
-(`/graphs/:id`, ids `g_<ULID>`) because that is what the project started as; the
-name is stable, and the engine decides whether it is one.
+**Database.** A database is the unit everything else hangs off: it is one Durable
+Object with one id, one set of credentials and one snapshot history. The HTTP API
+calls it a *graph* (`/graphs/:id`, ids `g_<ULID>`) because that is what the
+project started as. The name is stable, and the engine decides whether the thing
+it names is a graph.
 
-**Engine.** Immutable, chosen at creation. It decides the language, the bytes on
-disk and the snapshot format, so changing it is a new database. See
-[Engines](#engines).
+**Engine.** An engine is chosen when the database is created and cannot change
+afterwards. It decides the language, the bytes on disk and the snapshot format, so
+changing it means creating a new database. See [Engines](#engines).
 
 **Id and name.** The id is opaque, immutable, and the only thing addressed —
 it is the Durable Object name, the store name and the URL segment. The name is a
 D1 column, unique per tenant, editable with `PATCH /graphs/:id`. Renaming moves
 no bytes.
 
-**Credentials.** Three levels, all hashed inside the object so authorization
-survives losing the D1 registry entirely:
+**Credentials.** There are four credentials, and all of them are hashed inside the
+object so that authorization survives losing the D1 registry entirely:
 
 | credential | prefix | minted by | reaches |
 |---|---|---|---|
@@ -177,8 +180,9 @@ are bounded:
 | statement budget | 30 s | `MAX_EXECUTION_MS` | the engine's `TransactionTimedOut…` |
 | import bytes | 64 MiB | `MAX_IMPORT_BYTES` | `EntityTooLarge` |
 
-**Snapshot.** A database's bytes in its engine's own format, archived to D1 and
-mirrored in R2. See [Snapshots and durability](#snapshots-and-durability).
+**Snapshot.** A snapshot is the database's bytes in its engine's own format. It is
+archived to D1 and mirrored in R2. See
+[Snapshots and durability](#snapshots-and-durability).
 
 ## Engines
 
@@ -188,8 +192,9 @@ wire.
 
 ### Creating a database of a given engine
 
-`POST /graphs` takes `{"name"?, "engine"?}`; `engine` is one of `relate`,
-`pglite`, `sqlite`, anything else is `400`. Four things happen, in order:
+`POST /graphs` takes `{"name"?, "engine"?}`. The `engine` field is one of
+`relate`, `pglite` or `sqlite`; anything else is refused with `400`. Four things
+happen, in order:
 
 1. **The control plane writes the intent.** A D1 row records the id, tenant,
    owner token hash and engine. The row is the only place the engine is chosen
@@ -212,8 +217,8 @@ statement run in the wrong language.
 
 ### `relate` — graph, Cypher
 
-Relate's wasm build (8.2 MB, 3.1 MB gzipped), vendored under `src/relate-wasm/`
-and patched in four places. The default engine.
+The `relate` engine is Relate's wasm build — 8.2 MB, or 3.1 MB gzipped — vendored
+under `src/relate-wasm/` and patched in four places. It is the default engine.
 
 **Opens.** `openGraph(storage, id)` opens the engine's own durable store at
 `opfs://<id>`, where the name is the database id. `src/opfs-shim.ts` implements
@@ -233,8 +238,8 @@ fold that is a real checkpoint followed by slot reclaim. Snapshot format `DRLI1`
 
 ### `pglite` — relational, PostgreSQL 18
 
-PostgreSQL 18.3 compiled to wasm, running inside the Durable Object. Real
-Postgres: real SQL, real transactions.
+The `pglite` engine is PostgreSQL 18.3 compiled to wasm and running inside the
+Durable Object. It is real Postgres, which means real SQL and real transactions.
 
 **Opens.** `src/engines/pglite-fs.ts` is a POSIX filesystem over
 `ctx.storage.sql` — `pglite_files` (one row per file or directory),
@@ -261,8 +266,9 @@ archive. Snapshot format `PGDATA1`; fold is Postgres's `CHECKPOINT`; cold boot i
 
 ### `sqlite` — relational, SQLite
 
-No engine binary: the database *is* `ctx.storage.sql`, the Durable Object's own
-SQLite, exposed as a SQL source. No bundle, no seed, no cold boot.
+There is no engine binary. The database *is* `ctx.storage.sql`, the Durable
+Object's own SQLite, exposed as a SQL source. There is nothing to download,
+nothing to seed and nothing to boot.
 
 **Opens.** It does not. The constructor takes the storage handle and every
 statement runs against it. The database's tables are ordinary tables in the
@@ -281,8 +287,8 @@ open while an HTTP request returns — so `/tx` answers `501` rather than
 pretending. Read-only credentials are enforced by classifying the statement with
 a conservative keyword scan outside strings and comments, because there is no
 read-only connection to open; a column literally named `delete` is refused.
-Snapshot format `SQLITE1`, a structured dump of DDL plus rows from
-`sqlite_master`. Nothing to fold.
+Its snapshot format is `SQLITE1`, a structured dump of DDL plus rows read from
+`sqlite_master`. There is nothing to fold.
 
 ### Comparison
 
@@ -353,9 +359,9 @@ statement poisons its transaction and commit says so. Engines with
 
 ### Versioned documents
 
-One version header, `x-durelate-version: 1`, on every JSON response, and one
-document describing the whole contract: `GET /openapi.json` (OpenAPI 3.1).
-Breaking changes bump the version; additive fields do not.
+Every JSON response carries the header `x-durelate-version: 1`, and one document
+describes the whole contract: `GET /openapi.json`, which is OpenAPI 3.1. Breaking
+changes bump the version; additive fields do not.
 
 ## API
 
@@ -463,7 +469,7 @@ Folding is host-driven because the wasm build has no timer thread:
   folds immediately;
 - **alarm backstop** — the first write after a fold arms a 60-second alarm, so a
   database written once and then left alone still folds;
-- **before every export**, and on `POST /graphs/:id/checkpoint`.
+- **every export**, which folds first, as does `POST /graphs/:id/checkpoint`.
 
 For `relate`, a freed slot keeps its bytes (the VFS pushes the id onto a freelist
 and never truncates), so folding is a checkpoint plus a reclaim that reads the
@@ -471,11 +477,12 @@ catalog and truncates the slots it no longer names. Exports use the live-slot
 set, so an image is the database, not the database plus its history — the social
 example exports as ~5 files / 77 KB instead of 65 files / 350 KB.
 
-**Export and import.** `POST /graphs/:id/export` writes an image to D1, mirrors
-it in R2, and returns a record; `GET /graphs/:id/snapshots/:sid` downloads it
-with `x-durelate-sha256` and `x-durelate-format`. `POST /graphs/:id/import` takes
-`{snapshotId}` and restores it — in place for `relate` and `sqlite`, `501` for
-`pglite`, whose wasm memory cannot host a second instance.
+**Export and import.** `POST /graphs/:id/export` writes an image to D1, mirrors it
+in R2 and returns a record. `GET /graphs/:id/snapshots/:sid` downloads that image,
+with `x-durelate-sha256` and `x-durelate-format` describing it.
+`POST /graphs/:id/import` takes a `{snapshotId}` and restores it. Restoration
+happens in place for `relate` and `sqlite`; `pglite` answers `501`, because its
+wasm memory cannot host a second instance beside the running one.
 
 **Archives before destruction.** `DELETE /graphs/:id` writes a `pre-delete`
 image; `POST …/import` writes a `pre-import` image of what it replaces. Both are
@@ -510,7 +517,7 @@ replaces the tables, and the next query reopens.
 - **One writer.** A Durable Object is single-threaded, so statements serialise
   inside a database. That is the engine's own model — and why the transaction
   registry needs no locks — but one slow statement delays the next.
-- **Import replaces, it does not merge.** It is reversible through the
+- **Import replaces rather than merges.** It is reversible through the
   `pre-import` image, not incremental.
 - **Storage is reported, not enforced.** A write cannot be refused mid-statement
   without a transaction to unwind, so `GET /graphs/:id` reports bytes and the
@@ -521,18 +528,20 @@ replaces the tables, and the next query reopens.
 - **The schema is a document, not a policy engine.** It publishes element types,
   constraints, indexes and the ontology so an ACL can be built against them. This
   version enforces mode and caps, not per-label grants.
-- **No Bolt, no `.rl` bundles.** The data plane is HTTP. Snapshots are
-  durelate's own formats; `relate pull`/`push` reach a database through Query API
-  v2, not a bundle.
+- **There is no Bolt and no `.rl` bundles.** The data plane is HTTP. Snapshots
+  are durelate's own formats, and `relate pull`/`push` reach a database through
+  Query API v2 rather than through a bundle.
 - **`SHOW CURRENT GRAPH TYPE` must be parseable.** An unreadable form never fails
   the route — the document says `parsed: false` and carries the specification
   verbatim — but element types are then absent until the parser learns the form.
 
 ## Operations
 
-**Audit.** Every statement leaves an entry in the database's ring (last 1 000):
-timestamp, principal, mode, statement head (256 chars), `sha256(statement +
-params)`, rows, elapsed, error code. Parameter **values** are never stored. The
+**Audit.** Every statement leaves an entry in the database's ring, which keeps the
+last 1 000. An entry records when the statement ran, who ran it, the mode it ran
+under, its first 256 characters, a hash of the statement and its parameters, and
+how many rows came back and how long it took. Parameter **values** are never
+stored. The
 hash is stable across key order, so the same call is correlatable without keeping
 its content. `GET /graphs/:id/audit?since=<seq>` pages it; control-plane events
 (created, renamed, exported, imported, deleted, checkpointed, token minted or
@@ -600,11 +609,12 @@ range reads. It is not registered as an engine yet; see that directory's README.
 Why the system is shaped the way it is. Each of these is a constraint that
 removed options rather than a preference.
 
-**A Durable Object per database.** Relate is one graph per store, single-threaded,
-single user, and its storage layer is a *synchronous* VFS. A Durable Object is
-the only Cloudflare primitive with all three: one execution context, synchronous
-SQLite, state that outlives the isolate. Databases are then unbounded in number —
-naming an object is creating a database — without a provisioning step.
+**A Durable Object per database.** Relate keeps one graph per store. It is
+single-threaded and single-user, and its storage layer is a *synchronous* VFS. A
+Durable Object is the only Cloudflare primitive that offers all three: one
+execution context, synchronous SQLite, and state that outlives the isolate.
+Databases are then unbounded in number, because naming an object is creating one,
+and nothing has to be provisioned.
 
 **The graph engine is upstream plus four patches.** The wasm bundle opens its
 durable store with `RelateDb.open("opfs://<id>")`, which touches four browser
@@ -619,11 +629,11 @@ so catalog, slot pool, freelist and VFS semantics stay upstream-owned.
 | 0004 | `begin` / `run` / `commit` / `rollback`, access mode, per-transaction budget | Query API v2's managed transactions |
 
 **PGlite needed three things, none of them storage.** Emscripten's runtime code
-generation is precompiled (`scripts/pglite-callbacks.mjs`) because Workers forbid
-`new WebAssembly.Module` and PGlite's `addFunction` uses exactly that; `initdb`
-runs at build time (`scripts/pglite-seed.mjs`) because a Worker has no processes;
-and the vendored build asks for 64 MiB rather than 128 MiB, because 128 MB is the
-whole object. The filesystem is 8 KiB pages because Postgres writes WAL in 8 KiB
+generation is precompiled (`scripts/pglite-callbacks.mjs`), because Workers forbid
+`new WebAssembly.Module` and PGlite's `addFunction` uses exactly that. `initdb`
+runs at build time (`scripts/pglite-seed.mjs`), because a Worker has no processes
+to exec. And the vendored build asks for 64 MiB rather than 128 MiB, because
+128 MB is the whole object. The filesystem is 8 KiB pages because Postgres writes WAL in 8 KiB
 records and fsyncs constantly. Two details cost real time and are worth knowing:
 a filesystem error must carry a numeric `code` (a string leaves an unrecognised
 errno and a missing WAL segment becomes fatal), and the root inode is the mount
