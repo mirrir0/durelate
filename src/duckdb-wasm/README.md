@@ -17,7 +17,7 @@ has only a getter`) — the module namespace is not writable.
 | mode | `relsize` / `base` — `-Oz`, single-threaded, **wasm_eh**, `FILESYSTEM=0` |
 | size | 26 MB raw, 6.2 MB gzipped |
 | extensions | `json`, `parquet`, `autocomplete`, `nanoarrow`, `core_functions` |
-| seed | `seed.data` — a blank database written by DuckDB 1.4.1, 12 KB, upgraded on first write |
+| seed | `seed.data` — a blank database written by **DuckDB 2.0.1**, 12 KB |
 
 `wasm_mvp` was **discontinued in 2.0.1**: core extensions are no longer built for
 it. `base` is `wasm_eh`, which workerd supports, and it is the only slim platform
@@ -38,20 +38,23 @@ the 1.4 build needed is in `patches/duckdb/obsolete-1.4/`.
 `seed.data` exists because DuckDB's wasm build cannot create a file: it has no
 emscripten filesystem behind it (`FILESYSTEM=0`), so a database path that does
 not exist fails to open rather than being initialised. Every new graph starts
-from a copy of that blank database, and it is still the 1.4.1 one: 2.0.1 reads it
-and upgrades it on the first write, which the snapshot tests cover. Regenerating
-it against 2.0.1 is worth doing when there is a way to write a file from inside
-the module — `scripts/duckdb-build.sh` used to do it outside with:
+from a copy of that blank database.
 
-```python
-import duckdb
-c = duckdb.connect("seed.data")
-c.execute("CHECKPOINT")
-c.close()
+The file is written by DuckDB **2.0.1**, outside the module, because the module
+cannot create one — it has no filesystem to create it on. The recipe is the whole
+of it:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install duckdb==2.0.1
+.venv/bin/python -c 'import duckdb; c = duckdb.connect("seed.data"); c.execute("CHECKPOINT"); c.close()'
 ```
 
-The version matters: a database file carries a storage version (v0.10.2 for
-DuckDB 1.4.x) and DuckDB refuses to open one from a newer release.
+The version matters in both directions. A database file carries a storage
+version, and DuckDB refuses to open one written by a newer release — so a seed
+from 2.1 would be unopenable here, and a seed from 1.4.1 opens but is upgraded
+into 2.0.1's format on the first write, which is work done once per graph for no
+reason. Twelve kilobytes is cheap; carrying a file format the engine no longer
+writes is not.
 
 ## Why not the npm package
 
