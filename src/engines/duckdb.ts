@@ -108,6 +108,22 @@ const encodeValue = (value: unknown): unknown => {
   return value ?? null;
 };
 
+/**
+ * A Decimal column, decoded.
+ *
+ * apache-arrow hands back a `DecimalBigNum`, whose `toJSON` is a *quoted*
+ * string — so `sum(n)` over integers, which DuckDB types as `DECIMAL(38,0)`,
+ * arrived at the wire as `"1500"` with the quotes inside it. `String()` on the
+ * value is the exact decimal, so the fix is to read it that way and keep a
+ * number only when the round trip is lossless.
+ */
+const decimalValue = (value: unknown): unknown => {
+  if (value === null || value === undefined) return null;
+  const text = String(value);
+  const asNumber = Number(text);
+  return Number.isFinite(asNumber) && String(asNumber) === text ? asNumber : text;
+};
+
 /** DuckDB's message, classified. The engine has no SQLSTATE to hand us. */
 export function classify(message: string): EngineError {
   const text = message.replace(/^Error:\s*/, "");
@@ -208,10 +224,13 @@ export function decodeArrow(ipc: Uint8Array): {
   const table = tableFromIPC(ipc);
   const columns = table.schema.fields.map((field) => field.name);
   const columnTypes = table.schema.fields.map((field) => String(field.type));
+  const decimals = columnTypes.map((type) => type.startsWith("Decimal"));
   const rows: Array<Record<string, unknown>> = [];
   for (const row of table) {
     const out: Record<string, unknown> = {};
-    for (const column of columns) out[column] = encodeValue(row[column]);
+    for (const [index, column] of columns.entries()) {
+      out[column] = decimals[index] ? decimalValue(row[column]) : encodeValue(row[column]);
+    }
     rows.push(out);
   }
   return { columns, columnTypes, rows };
