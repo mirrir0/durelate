@@ -107,13 +107,26 @@ BUNDLE="$DIR/packages/duckdb-wasm/src/bindings"
 ls -l "$BUNDLE/duckdb-base.wasm" "$BUNDLE/duckdb-base.js"
 shasum -a 256 "$BUNDLE/duckdb-base.wasm" "$BUNDLE/duckdb-base.js"
 
-# Quack is opt-in: point DUCKDB_QUACK_DIR at a patched duckdb-quack checkout (see
-# patches/quack/) and it is linked in. It does not load yet — see that README —
-# so the default build has none of it.
-if [[ -n "${DUCKDB_QUACK_DIR:-}" ]]; then
-  echo "== quack: $DUCKDB_QUACK_DIR =="
-  export DUCKDB_QUACK_DIR
+# Quack is part of the build. The committed module has it linked, and a module
+# without it is a module that cannot attach a peer, so a missing checkout is an
+# error rather than a quiet downgrade.
+if [[ -z "${DUCKDB_QUACK_DIR:-}" ]]; then
+  for candidate in "$HOME/src/duckdb-quack" "$ROOT/../duckdb-quack"; do
+    if [[ -d "$candidate/src" ]]; then
+      DUCKDB_QUACK_DIR="$candidate"
+      break
+    fi
+  done
 fi
+if [[ -z "${DUCKDB_QUACK_DIR:-}" || ! -d "$DUCKDB_QUACK_DIR/src" ]]; then
+  echo "error: duckdb-quack not found. Clone it and apply patches/quack/:" >&2
+  echo "  git clone https://github.com/duckdb/duckdb-quack ~/src/duckdb-quack" >&2
+  echo "  git -C ~/src/duckdb-quack checkout 3bc63c01f80a13d57ca02a721dd13908c1d934c1" >&2
+  echo "  git -C ~/src/duckdb-quack apply $ROOT/patches/quack/0002-client-only-and-server-seam.patch" >&2
+  exit 1
+fi
+echo "== quack: $DUCKDB_QUACK_DIR =="
+export DUCKDB_QUACK_DIR
 
 if [[ "$SYNC" == yes ]]; then
   DEST="$ROOT/src/duckdb-wasm"

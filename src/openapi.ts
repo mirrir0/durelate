@@ -527,6 +527,82 @@ export const openapi = (origin: string) => ({
         responses: { "200": ok("flushed"), ...errors },
       },
     },
+    "/quack": {
+      post: {
+        summary: "Quack protocol (peer token, inside the protocol)",
+        description:
+          "Quack's client posts to a fixed path on the host it was given and carries no graph in the " +
+          "URL, so the graph arrives in an `x-durelate-graph` header that the client's secret adds " +
+          "with `EXTRA_HTTP_HEADERS`. The body is the protocol: it is forwarded to the object " +
+          "untouched, and the extension checks the peer's token itself. This route is therefore not " +
+          "behind the graph's own credentials.",
+        requestBody: {
+          required: true,
+          content: { "application/vnd.duckdb": { schema: { type: "string", format: "binary" } } },
+        },
+        responses: {
+          "200": {
+            description: "the protocol's answer",
+            content: { "application/vnd.duckdb": { schema: { type: "string", format: "binary" } } },
+          },
+          ...errors,
+        },
+      },
+    },
+    "/graphs/{id}/quack/token": {
+      get: {
+        summary: "The token a peer must present (owner)",
+        description:
+          "Generated once and kept in the object. It is not a durelate credential: it never leaves " +
+          "the quack protocol, and rotating it would break every existing peer.",
+        security: [{ owner: [] }],
+        parameters: [idPath],
+        responses: { "200": ok("token"), ...errors },
+      },
+    },
+    "/graphs/{id}/peer": {
+      post: {
+        summary: "Attach another database over quack (owner, duckdb only)",
+        description:
+          "Not a mount and not a federated link. A mount copies bytes and a federated link copies " +
+          "rows; a peer is the other object's own catalog with its transaction manager behind it, so " +
+          "a write lands there during the statement and a rollback reaches it. `url` is a `quack:` " +
+          "URL; `headers` carry whatever the host needs to route the request, which for durelate is " +
+          "`X-Durelate-Graph`.",
+        security: [{ owner: [] }],
+        parameters: [idPath],
+        requestBody: jsonBody({
+          type: "object",
+          required: ["alias", "url", "token"],
+          properties: {
+            alias: { type: "string", description: "a SQL identifier to attach it under" },
+            url: { type: "string", description: "a quack: URL, e.g. quack:example.workers.dev:443" },
+            token: { type: "string", description: "the peer's quack token" },
+            headers: {
+              type: "object",
+              additionalProperties: { type: "string" },
+              description: "extra HTTP headers on every request, e.g. X-Durelate-Graph",
+            },
+          },
+        }),
+        responses: { "200": ok("attached alias"), ...errors },
+      },
+      get: {
+        summary: "The attached peers (owner)",
+        security: [{ owner: [] }],
+        parameters: [idPath],
+        responses: { "200": ok("peers"), ...errors },
+      },
+    },
+    "/graphs/{id}/peer/{alias}": {
+      delete: {
+        summary: "Detach a peer (owner)",
+        description: "Nothing is written back: the peer already has the writes.",
+        security: [{ owner: [] }],
+        parameters: [idPath, { name: "alias", in: "path", required: true, schema: { type: "string" } }],
+        responses: { "200": ok("detached"), ...errors },
+      },
+    },
     "/graphs/{id}/federate": {
       post: {
         summary: "Link a live peer database (owner)",

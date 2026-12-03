@@ -1,15 +1,12 @@
 diff --git a/lib/base_exported_list.txt b/lib/base_exported_list.txt
-index 39f6f53..de45b5e 100644
+index 39f6f53..61e8dc4 100644
 --- a/lib/base_exported_list.txt
 +++ b/lib/base_exported_list.txt
-@@ -50,3 +50,7 @@ _duckdb_web_reset
+@@ -50,3 +50,4 @@ _duckdb_web_reset
  _duckdb_web_tokenize
  _duckdb_web_tokenize_buffer
  _duckdb_web_udf_scalar_create
-+_duckdb_web_quack_server_create
-+_duckdb_web_quack_handle
-+_duckdb_web_quack_free
-+_duckdb_web_quack_server_destroy
++_duckdb_web_query_run_async
 diff --git a/lib/cmake/duckdb.cmake b/lib/cmake/duckdb.cmake
 index 594975b..5ac76c8 100644
 --- a/lib/cmake/duckdb.cmake
@@ -54,19 +51,42 @@ index 594975b..5ac76c8 100644
    duckdb
    INTERFACE ${DUCKDB_INCLUDE_DIR}
 diff --git a/lib/src/webdb_api.cc b/lib/src/webdb_api.cc
-index b46336a..5b317f0 100644
+index b46336a..d1643c3 100644
 --- a/lib/src/webdb_api.cc
 +++ b/lib/src/webdb_api.cc
-@@ -8,6 +8,8 @@
+@@ -8,6 +8,9 @@
  #include "duckdb/web/query_thread.h"
  #include "duckdb/web/status.h"
  #include "duckdb/web/utils/wasm_response.h"
 +#include <emscripten.h>
 +
++#include "duckdb/web/http_wasm.h"
  #include "duckdb/web/webdb.h"
  
  using namespace duckdb::web;
-@@ -283,6 +285,29 @@ void duckdb_web_get_tablenames_buffer(WASMResponse* packed, ConnectionHdl connHd
+@@ -229,6 +232,21 @@ void duckdb_web_query_run(WASMResponse* packed, ConnectionHdl connHdl, const cha
+     WASMResponseBuffer::Get().Store(*packed, std::move(r));
+ }
+ 
++/// Run a query on an entry point that may suspend on asynchronous I/O.
++///
++/// Identical to duckdb_web_query_run, except that the transport is permitted to
++/// suspend. This export is wrapped with WebAssembly.promising (see -sJSPI_EXPORTS
++/// in lib/CMakeLists.txt), so it returns a promise that settles when the
++/// statement finishes rather than when it starts.
++///
++/// Only statements that can reach the network need this. Everything else stays
++/// on the synchronous entry point, which is why the split exists rather than
++/// making every query asynchronous.
++void duckdb_web_query_run_async(WASMResponse* packed, ConnectionHdl connHdl, const char* script) {
++    web::ScopedSuspend allow;
++    duckdb_web_query_run(packed, connHdl, script);
++}
++
+ /// Run a query (as a buffer)
+ void duckdb_web_query_run_buffer(WASMResponse* packed, ConnectionHdl connHdl, const uint8_t* buffer,
+                                  size_t buffer_length) {
+@@ -283,6 +301,32 @@ void duckdb_web_get_tablenames_buffer(WASMResponse* packed, ConnectionHdl connHd
      auto r = query_thread::Run([&] { return c->GetTableNames(query); });
      WASMResponseBuffer::Get().Store(*packed, std::move(r));
  }
@@ -78,6 +98,7 @@ index b46336a..5b317f0 100644
 +                                     const char* peer, size_t* response_length);
 +extern "C" void quack_web_free(void* buffer);
 +extern "C" void quack_web_server_destroy(void* handle);
++extern "C" const char* quack_web_last_error();
 +
 +/// Create a quack server for the database this connection belongs to
 +EMSCRIPTEN_KEEPALIVE void* duckdb_web_quack_server_create(ConnectionHdl connHdl, const char* token) {
@@ -91,6 +112,8 @@ index b46336a..5b317f0 100644
 +}
 +EMSCRIPTEN_KEEPALIVE void duckdb_web_quack_free(void* buffer) { quack_web_free(buffer); }
 +EMSCRIPTEN_KEEPALIVE void duckdb_web_quack_server_destroy(void* server) { quack_web_server_destroy(server); }
++/// Why the last server creation failed, or the empty string
++EMSCRIPTEN_KEEPALIVE const char* duckdb_web_quack_last_error() { return quack_web_last_error(); }
 +#endif
 +
  /// Insert arrow from an ipc stream

@@ -1,0 +1,1393 @@
+diff --git a/lib/include/duckdb/web/http_wasm.h b/lib/include/duckdb/web/http_wasm.h
+index de32a19..258990f 100644
+--- a/lib/include/duckdb/web/http_wasm.h
++++ b/lib/include/duckdb/web/http_wasm.h
+@@ -4,6 +4,27 @@
+ 
+ namespace duckdb {
+ 
++namespace web {
++
++//! Whether the call in progress may suspend on asynchronous I/O.
++//!
++//! Only an export wrapped with `WebAssembly.promising` may: from any other
++//! export, suspending is a hard error. The async entry points raise this for the
++//! duration of the call, and the transport reads it to decide between suspending
++//! on `fetch` and reporting the URL as unreachable.
++extern bool can_suspend;
++
++//! Raise `can_suspend` for a scope. Not reentrant by design: a statement either
++//! runs through an async export or it does not.
++struct ScopedSuspend {
++    ScopedSuspend() { can_suspend = true; }
++    ~ScopedSuspend() { can_suspend = false; }
++    ScopedSuspend(const ScopedSuspend &) = delete;
++    ScopedSuspend &operator=(const ScopedSuspend &) = delete;
++};
++
++}  // namespace web
++
+ class HTTPWasmUtil : public HTTPUtil {
+    public:
+     unique_ptr<HTTPClient> InitializeClient(HTTPParams &http_params, const string &proto_host_port) override;
+diff --git a/lib/src/host_bridge.js b/lib/src/host_bridge.js
+new file mode 100644
+index 0000000..909a4a5
+--- /dev/null
++++ b/lib/src/host_bridge.js
+@@ -0,0 +1,139 @@
++/**
++ * What DuckDB-Wasm needs from its host that C++ cannot reach itself.
++ *
++ * Two things so far: HTTP (below) and random bytes (at the end). Both exist
++ * because the synchronous C++ interface has no counterpart in a Worker, and both
++ * are supplied by the platform rather than emulated.
++ *
++ * DuckDB's HTTPUtil is a synchronous C++ interface: `Get` returns a response,
++ * not a future. In a browser that is implemented with synchronous
++ * XMLHttpRequest. A Cloudflare Worker has no XMLHttpRequest and nothing to block
++ * on, so the synchronous form cannot exist there at all.
++ *
++ * JSPI closes the gap. The C++ side declares this function with the
++ * `__asyncjs__` prefix, which makes emscripten wrap the import with
++ * `WebAssembly.Suspending`; a JS function returning a promise therefore suspends
++ * the wasm stack and resumes it when the promise settles. From C++ the call is
++ * still an ordinary synchronous call.
++ *
++ * That only works when the caller was reached through an export wrapped with
++ * `WebAssembly.promising` (emscripten does that for the exports named in
++ * `-sJSPI_EXPORTS`). Called from any other export, suspending is a hard error,
++ * so the caller passes whether it is allowed to suspend and this returns null —
++ * the same answer as an unreachable network — when it is not.
++ *
++ * Response layout, little-endian, allocated here and freed by C++:
++ *
++ *   exe:     [0..3]  pointer to the header block
++ *            [4..7]  body length
++ *            [8..]   body bytes
++ *   headers: [0..3]  HTTP status
++ *            [4..7]  header block length
++ *            [8..]   "name: value\r\n" lines
++ */
++
++mergeInto(LibraryManager.library, {
++  // Deliberately not an `async function`: this must return a number, not a
++  // promise, when the caller may not suspend. WebAssembly.Suspending only
++  // suspends on a promise, and an async function would hand back one every time.
++  __asyncjs__duckdb_web_http_fetch: function (
++    methodAt,
++    urlAt,
++    headerCount,
++    headersAt,
++    bodyAt,
++    bodyLength,
++    maySuspend,
++  ) {
++    // Suspending outside a promising export throws and takes the statement with
++    // it. Refusing here degrades to the old failure instead: an unreachable URL.
++    if (!maySuspend) return 0;
++    return (async () => {
++    const method = UTF8ToString(methodAt);
++    const url = UTF8ToString(urlAt);
++
++    const headers = {};
++    const headerWords = new Int32Array(wasmMemory.buffer);
++    const base = headersAt >> 2;
++    for (let i = 0; i < headerCount; i++) {
++      const name = UTF8ToString(headerWords[base + i * 2]);
++      const value = UTF8ToString(headerWords[base + i * 2 + 1]);
++      // The same two adjustments the synchronous implementation made: a Worker
++      // may not set Host, and User-Agent is ignored either way.
++      if (name === "Host") {
++        headers["X-Host-Override"] = value;
++      } else if (name === "User-Agent") {
++        continue;
++      } else {
++        headers[name] = value;
++      }
++    }
++
++    const init = { method, headers };
++    if (bodyLength > 0) {
++      init.body = new Uint8Array(wasmMemory.buffer).slice(bodyAt, bodyAt + bodyLength);
++    }
++
++    let response;
++    try {
++      response = await fetch(url, init);
++    } catch (e) {
++      // Network, DNS, TLS or CORS: no response at all.
++      return 0;
++    }
++
++    const body = new Uint8Array(await response.arrayBuffer());
++    let headerText = "";
++    response.headers.forEach((value, name) => {
++      headerText += name + ": " + value + "\r\n";
++    });
++    const headerBytes = new TextEncoder().encode(headerText);
++
++    // Both allocations before any view is taken: _malloc can grow the heap and
++    // invalidate a cached view.
++    const headerBlock = _malloc(headerBytes.byteLength + 8);
++    const bodyBlock = _malloc(body.byteLength + 8);
++    const heap = new Uint8Array(wasmMemory.buffer);
++    const write32 = (at, value) => {
++      heap[at] = value & 0xff;
++      heap[at + 1] = (value >> 8) & 0xff;
++      heap[at + 2] = (value >> 16) & 0xff;
++      heap[at + 3] = (value >> 24) & 0xff;
++    };
++
++    heap.set(headerBytes, headerBlock + 8);
++    write32(headerBlock, response.status);
++    write32(headerBlock + 4, headerBytes.byteLength);
++
++    heap.set(body, bodyBlock + 8);
++    write32(bodyBlock, headerBlock);
++    write32(bodyBlock + 4, body.byteLength);
++
++    return bodyBlock;
++    })();
++  },
++});
++
++mergeInto(LibraryManager.library, {
++  /**
++   * Fill `outAt` with `byteCount` random bytes, hex encoded — two characters per
++   * byte, so the caller must provide `byteCount * 2` bytes of space.
++   *
++   * DuckDB derives a quack server's HMAC key from its encryption util, which in
++   * wasm has no entropy source and refuses to invent one. The platform does have
++   * a CSPRNG, so the key is generated here instead of accepting an unsafe flag.
++   *
++   * Synchronous: crypto.getRandomValues is, and nothing has to be awaited.
++   */
++  duckdb_web_random_hex: function (outAt, byteCount) {
++    const bytes = new Uint8Array(byteCount);
++    crypto.getRandomValues(bytes);
++    const hex = "0123456789abcdef";
++    const heap = new Uint8Array(wasmMemory.buffer);
++    for (let i = 0; i < byteCount; i++) {
++      heap[outAt + i * 2] = hex.charCodeAt(bytes[i] >> 4);
++      heap[outAt + i * 2 + 1] = hex.charCodeAt(bytes[i] & 0x0f);
++    }
++    return byteCount;
++  },
++});
+diff --git a/lib/src/http_wasm.cc b/lib/src/http_wasm.cc
+index 5d93919..ea1c29e 100644
+--- a/lib/src/http_wasm.cc
++++ b/lib/src/http_wasm.cc
+@@ -11,10 +11,27 @@
+ 
+ namespace duckdb {
+ 
++namespace web {
++bool can_suspend = false;
++}  // namespace web
++
+ namespace {
+ 
+-//! Response headers as XMLHttpRequest.getAllResponseHeaders() formats them: one "name: value" per
+-//! CRLF-terminated line, names lower-cased by the browser (HTTPHeaders is case-insensitive).
++//! The host's HTTP transport. The `__asyncjs__` prefix is what makes emscripten
++//! wrap this import with `WebAssembly.Suspending`, so the JavaScript behind it
++//! may return a promise and the wasm stack suspends until it settles. From here
++//! it is an ordinary synchronous call.
++//!
++//! Returns a buffer in the layout documented in `http_jspi.js`, or null when the
++//! request could not be made — an unreachable host, or a caller that may not
++//! suspend. C++ owns the buffers and frees both.
++extern "C" char *__asyncjs__duckdb_web_http_fetch(const char *method, const char *url, int header_count,
++                                                  const char **headers, const char *body, int body_length,
++                                                  int may_suspend);
++
++//! Response headers as one "name: value" per CRLF-terminated line, the format
++//! XMLHttpRequest.getAllResponseHeaders() produced. Names are lower-cased;
++//! HTTPHeaders is case-insensitive.
+ void ParseResponseHeaders(const string &raw, HTTPHeaders &headers) {
+     for (auto &line : StringUtil::Split(raw, "\r\n")) {
+         auto colon = line.find(':');
+@@ -39,15 +56,15 @@ class HTTPWasmClient : public HTTPClient {
+     void Initialize(HTTPParams &) override {}
+     string host_port;
+ 
+-    unique_ptr<HTTPResponse> Get(GetRequestInfo &info) override {
+-        // clang-format off
+-        unique_ptr<HTTPResponse> res;
+-
+-        string path = info.url;
+-        if (path[0] == '/') path = host_port + info.url;
+-
++    //! The URL as the transport should see it: relative to the client's host, with
++    //! the S3-tables proxy applied and a scheme when the caller gave none.
++    string ResolveUrl(const string &url) const {
++        string path = url;
++        if (!path.empty() && path[0] == '/') {
++            path = host_port + url;
++        }
+         if (!web::experimental_s3_tables_global_proxy.empty()) {
+-            if (info.url.rfind(web::experimental_s3_tables_global_proxy, 0) != 0) {
++            if (url.rfind(web::experimental_s3_tables_global_proxy, 0) != 0) {
+                 auto id_table = path.find("--table-s3.s3.");
+                 auto id_aws = path.find(".amazonaws.com/");
+                 if (id_table != std::string::npos && id_aws != std::string::npos && id_table < id_aws) {
+@@ -58,1055 +75,115 @@ class HTTPWasmClient : public HTTPClient {
+         if ((path.rfind("https://", 0) != 0) && (path.rfind("http://", 0) != 0)) {
+             path = "https://" + path;
+         }
+-        const auto &headers = info.headers;
+-
+-        int n = 0;
+-        for (auto h : headers) {
+-            n++;
+-        }
+-        char **z = (char **)(void *)malloc(n * 4 * 2);
+-
+-        int i = 0;
+-        for (auto h : headers) {
+-            z[i] = (char *)malloc(h.first.size() * 4 + 1);
+-            memset(z[i], 0, h.first.size() * 4 + 1);
+-            memcpy(z[i], h.first.c_str(), h.first.size());
+-            i++;
+-            z[i] = (char *)malloc(h.second.size() * 4 + 1);
+-            memset(z[i], 0, h.second.size() * 4 + 1);
+-            memcpy(z[i], h.second.c_str(), h.second.size());
+-            i++;
+-        }
+-
+-        char *exe = NULL;
+-        exe = (char *)EM_ASM_PTR(
+-            {
+-                var url = (UTF8ToString($0));
+-                // threads: the memory is shared and growable, cached HEAP views may be stale in this worker; take fresh ones
+-                var H8 = new Uint8Array(wasmMemory.buffer); var H32 = new Int32Array(wasmMemory.buffer);
+-                if (typeof XMLHttpRequest === "undefined") {
+-                    return 0;
+-                }
+-                const xhr = new XMLHttpRequest();
+-		if (false && url.startsWith("http://")) {
+-			url = "https://" + url.substr(7);
+-		}
+-                xhr.open(UTF8ToString($3), url, false);
+-                xhr.responseType = "arraybuffer";
+-
+-                var i = 0;
+-                var len = $1;
+-                while (i < len*2) {
+-                    var ptr1 = H32[($2)/4 + i ];
+-                    var ptr2 = H32[($2)/4 + i + 1];
+-
+-                    try {
+-			var z = encodeURI(UTF8ToString(ptr1));
+-			if (z === "Host") z = "X-Host-Override";
+-			if (z === "User-Agent") {}
+-			else if (z.toLowerCase() === "authorization") {
+-                        	xhr.setRequestHeader(z, UTF8ToString(ptr2));
+-			} else {
+-
+-                        	xhr.setRequestHeader(z, encodeURI(UTF8ToString(ptr2)));
+-			}
+-                    } catch (error) {
+-                console.warn("Error while performing XMLHttpRequest.setRequestHeader()", error);
+-                    }
+-                    i += 2;
+-                }
+-
+-                try {
+-                    xhr.send(null);
+-                } catch {
+-                    return 0;
+-                }
+-                // Only a genuine network/CORS failure yields status 0; any real
+-                // HTTP response (including 4xx/5xx) must be surfaced with its body
+-                // and headers so callers (e.g. the Iceberg REST catalog) can react.
+-                if (xhr.status === 0) return 0;
+-                var uInt8Array = xhr.response;
+-                if (!uInt8Array) uInt8Array = new ArrayBuffer(0);
+-
+-                var len = uInt8Array.byteLength;
+-                var fileOnWasmHeap = _malloc(len + 8);
+-                H8 = new Uint8Array(wasmMemory.buffer);   // malloc may have grown the memory
+-
+-                var properArray = new Uint8Array(uInt8Array);
+-
+-                for (var iii = 0; iii < len; iii++) {
+-                    H8[iii + fileOnWasmHeap + 8] = properArray[iii];
+-                }
+-
+-                var LEN123 = new Uint8Array(4);
+-                LEN123[0] = len % 256;
+-                len -= LEN123[0];
+-                len /= 256;
+-                LEN123[1] = len % 256;
+-                len -= LEN123[1];
+-                len /= 256;
+-                LEN123[2] = len % 256;
+-                len -= LEN123[2];
+-                len /= 256;
+-                LEN123[3] = len % 256;
+-                len -= LEN123[3];
+-                len /= 256;
+-                H8.set(LEN123, fileOnWasmHeap + 4);
+-
+-		var headers = Uint8Array.from(Array.from(xhr.getAllResponseHeaders()).map(letter => letter.charCodeAt(0)));
+-		len = headers.byteLength;
+-                var headersOnWasmHeap = _malloc(len + 8);
+-                H8 = new Uint8Array(wasmMemory.buffer);   // malloc may have grown the memory
+-                for (var iii = 0; iii < len; iii++) {
+-                    H8[iii + headersOnWasmHeap + 8] = headers[iii];
+-                }
+-
+-                LEN123 = new Uint8Array(4);
+-                LEN123[0] = len % 256;
+-                len -= LEN123[0];
+-                len /= 256;
+-                LEN123[1] = len % 256;
+-                len -= LEN123[1];
+-                len /= 256;
+-                LEN123[2] = len % 256;
+-                len -= LEN123[2];
+-                len /= 256;
+-                LEN123[3] = len % 256;
+-                len -= LEN123[3];
+-                len /= 256;
+-                H8.set(LEN123, headersOnWasmHeap + 4);
+-
+-                // Stash the real HTTP status in the (otherwise unused) first 4
+-                // bytes of the headers buffer so C++ can recover it.
+-                var st123 = xhr.status;
+-                var STAT123 = new Uint8Array(4);
+-                STAT123[0] = st123 % 256; st123 -= STAT123[0]; st123 /= 256;
+-                STAT123[1] = st123 % 256; st123 -= STAT123[1]; st123 /= 256;
+-                STAT123[2] = st123 % 256; st123 -= STAT123[2]; st123 /= 256;
+-                STAT123[3] = st123 % 256;
+-                H8.set(STAT123, headersOnWasmHeap + 0);
+-
+-		len = headersOnWasmHeap;
+-                LEN123 = new Uint8Array(4);
+-                LEN123[0] = len % 256;
+-                len -= LEN123[0];
+-                len /= 256;
+-                LEN123[1] = len % 256;
+-                len -= LEN123[1];
+-                len /= 256;
+-                LEN123[2] = len % 256;
+-                len -= LEN123[2];
+-                len /= 256;
+-                LEN123[3] = len % 256;
+-                len -= LEN123[3];
+-                len /= 256;
+-                H8.set(LEN123, fileOnWasmHeap);
+-
+-                return fileOnWasmHeap;
+-            },
+-            path.c_str(), n, z, "GET");
+-        // clang-format on
+-
+-        i = 0;
+-        for (auto h : headers) {
+-            free(z[i]);
+-            i++;
+-            free(z[i]);
+-            i++;
+-        }
+-        free(z);
+-
+-        if (!exe) {
+-            res = make_uniq<HTTPResponse>(HTTPStatusCode::NotFound_404);
+-            res->reason = "Please consult the browser console for details, might be potentially a CORS error";
+-        } else {
+-            res = duckdb::make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+-
+-            uint64_t next = 0;
+-            {
+-                uint64_t LEN = 0;
+-                LEN *= 256;
+-                LEN += ((uint8_t *)exe)[3];
+-                LEN *= 256;
+-                LEN += ((uint8_t *)exe)[2];
+-                LEN *= 256;
+-                LEN += ((uint8_t *)exe)[1];
+-                LEN *= 256;
+-                LEN += ((uint8_t *)exe)[0];
+-                next = LEN;
+-            }
+-            uint64_t len = 0;
+-            {
+-                uint64_t LEN = 0;
+-                LEN *= 256;
+-                LEN += ((uint8_t *)exe)[3 + 4];
+-                LEN *= 256;
+-                LEN += ((uint8_t *)exe)[2 + 4];
+-                LEN *= 256;
+-                LEN += ((uint8_t *)exe)[1 + 4];
+-                LEN *= 256;
+-                LEN += ((uint8_t *)exe)[0 + 4];
+-                len = LEN;
+-            }
+-
+-            uint64_t len_headers = 0;
+-            {
+-                uint64_t LEN = 0;
+-                LEN *= 256;
+-                LEN += ((uint8_t *)next)[3 + 4];
+-                LEN *= 256;
+-                LEN += ((uint8_t *)next)[2 + 4];
+-                LEN *= 256;
+-                LEN += ((uint8_t *)next)[1 + 4];
+-                LEN *= 256;
+-                LEN += ((uint8_t *)next)[0 + 4];
+-                len_headers = LEN;
+-            }
+-
+-            // Recover the real HTTP status stashed in the headers buffer prefix.
+-            int32_t status_code = 0;
+-            status_code |= static_cast<uint8_t>(((uint8_t *)next)[0]);
+-            status_code |= static_cast<uint8_t>(((uint8_t *)next)[1]) << 8;
+-            status_code |= static_cast<uint8_t>(((uint8_t *)next)[2]) << 16;
+-            status_code |= static_cast<uint8_t>(((uint8_t *)next)[3]) << 24;
+-            if (status_code != 0) {
+-                res->status = HTTPUtil::ToStatusCode(status_code);
+-                res->reason = HTTPUtil::GetStatusMessage(res->status);
+-            }
+-
+-            char *ptr = reinterpret_cast<char *>(next);
+-
+-            ParseResponseHeaders(string(ptr + 8, len_headers), res->headers);
+-
+-            res->body = string(exe + 8, len);
+-
+-            idx_t LEN_X_T = len;
+-            if (info.content_handler) {
+-                info.content_handler(((const unsigned char *)exe) + 8, LEN_X_T);
+-            }
+-
+-            free(exe);
+-            free(ptr);
+-        }
++        return path;
++    }
+ 
++    //! One request, through the host. Every verb went through its own copy of this
++    //! logic before, with the response layout drifting between them; there is now
++    //! one implementation and one layout.
++    unique_ptr<HTTPResponse> HostFetch(const char *method, const string &url, const HTTPHeaders &headers,
++                                       const char *body, idx_t body_length, bool &transport_ok) {
++        // Calling a suspending import from a non-promising export is a hard error
++        // at the call itself — before any JavaScript runs — so the check has to be
++        // here rather than in the transport. A statement that reached the network
++        // through a synchronous entry point is reported as unreachable.
++        if (!web::can_suspend) {
++            transport_ok = false;
++            auto res = make_uniq<HTTPResponse>(HTTPStatusCode::NotFound_404);
++            res->reason = "This statement cannot reach the network: it ran through a synchronous entry point";
++            return res;
++        }
++
++        auto path = ResolveUrl(url);
++
++        // The header strings must outlive the call; the transport only reads them.
++        vector<string> names;
++        vector<string> values;
++        for (auto &h : headers) {
++            names.push_back(h.first);
++            values.push_back(h.second);
++        }
++        vector<const char *> pairs;
++        pairs.reserve(names.size() * 2);
++        for (idx_t i = 0; i < names.size(); i++) {
++            pairs.push_back(names[i].c_str());
++            pairs.push_back(values[i].c_str());
++        }
++
++        auto exe = __asyncjs__duckdb_web_http_fetch(method, path.c_str(), static_cast<int>(names.size()), pairs.data(),
++                                                    body, static_cast<int>(body_length),
++                                                    web::can_suspend ? 1 : 0);
++        transport_ok = exe != nullptr;
++        if (!transport_ok) {
++            auto res = make_uniq<HTTPResponse>(HTTPStatusCode::NotFound_404);
++            res->reason = web::can_suspend
++                              ? "Failed to reach the host; see the console for the underlying error"
++                              : "This statement cannot reach the network: it ran through a synchronous entry point";
++            return res;
++        }
++
++        auto header_block = reinterpret_cast<char *>(static_cast<uintptr_t>(ReadLittleEndian32(exe)));
++        auto body_size = ReadLittleEndian32(exe + 4);
++
++        auto res = make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
++        auto status_code = static_cast<int32_t>(ReadLittleEndian32(header_block));
++        auto headers_length = ReadLittleEndian32(header_block + 4);
++        if (status_code != 0) {
++            res->status = HTTPUtil::ToStatusCode(status_code);
++            res->reason = HTTPUtil::GetStatusMessage(res->status);
++        }
++        ParseResponseHeaders(string(header_block + 8, headers_length), res->headers);
++        res->body = string(exe + 8, body_size);
++
++        free(exe);
++        free(header_block);
+         return res;
+     }
+-    unique_ptr<HTTPResponse> Head(HeadRequestInfo &info) override {
+-        unique_ptr<HTTPResponse> res;
+-
+-        string path = info.url;
+-        if (path[0] == '/') path = host_port + info.url;
+ 
+-        if (!web::experimental_s3_tables_global_proxy.empty()) {
+-            if (info.url.rfind(web::experimental_s3_tables_global_proxy, 0) != 0) {
+-                auto id_table = path.find("--table-s3.s3.");
+-                auto id_aws = path.find(".amazonaws.com/");
+-                if (id_table != std::string::npos && id_aws != std::string::npos && id_table < id_aws) {
+-                    path = web::experimental_s3_tables_global_proxy + path.substr(8);
+-                }
+-            }
+-        }
+-        if ((path.rfind("https://", 0) != 0) && (path.rfind("http://", 0) != 0)) {
+-            path = "https://" + path;
+-        }
+-        const auto &headers = info.headers;
+-        int n = 0;
+-        for (auto h : headers) {
+-            n++;
+-        }
+-
+-        char **z = (char **)(void *)malloc(n * 4 * 2);
+-
+-        int i = 0;
+-        for (auto h : headers) {
+-            z[i] = (char *)malloc(h.first.size() * 4 + 1);
+-            memset(z[i], 0, h.first.size() * 4 + 1);
+-            memcpy(z[i], h.first.c_str(), h.first.size());
+-            i++;
+-            z[i] = (char *)malloc(h.second.size() * 4 + 1);
+-            memset(z[i], 0, h.second.size() * 4 + 1);
+-            memcpy(z[i], h.second.c_str(), h.second.size());
+-            i++;
+-        }
+-
+-        // clang-format off
+-        char *exe = NULL;
+-        exe = (char *)EM_ASM_PTR(
+-            {
+-                var url = (UTF8ToString($0));
+-                // threads: the memory is shared and growable, cached HEAP views may be stale in this worker; take fresh ones
+-                var H8 = new Uint8Array(wasmMemory.buffer); var H32 = new Int32Array(wasmMemory.buffer);
+-                if (typeof XMLHttpRequest === "undefined") {
+-                    return 0;
+-                }
+-                const xhr = new XMLHttpRequest();
+-		if (false && url.startsWith("http://")) {
+-			url = "https://" + url.substr(7);
+-		}
+-                xhr.open(UTF8ToString($3), url, false);
+-                xhr.responseType = "arraybuffer";
+-
+-                var i = 0;
+-                var len = $1;
+-                while (i < len*2) {
+-                    var ptr1 = H32[($2)/4 + i ];
+-                    var ptr2 = H32[($2)/4 + i + 1];
+-
+-                    try {
+-			var z = encodeURI(UTF8ToString(ptr1));
+-			if (z === "Host") z = "X-Host-Override";
+-			if (z === "User-Agent") {}
+-			else if (z.toLowerCase() === "authorization") {
+-                        	xhr.setRequestHeader(z, UTF8ToString(ptr2));
+-			} else {
+-				
+-                        	xhr.setRequestHeader(z, encodeURI(UTF8ToString(ptr2)));
+-			}
+-                    } catch (error) {
+-                console.warn("Error while performing XMLHttpRequest.setRequestHeader()", error);
+-                    }
+-                    i += 2;
+-                }
+-
+-                try {
+-                    xhr.send(null);
+-                } catch {
+-                    return 0;
+-                }
+-                if (xhr.status === 0) return 0;
+-
+-                var uInt8Array = xhr.response;
+-                if (!uInt8Array) uInt8Array = new ArrayBuffer(0);
+-                var len = uInt8Array.byteLength;
+-                var fileOnWasmHeap = _malloc(len + 8);
+-                H8 = new Uint8Array(wasmMemory.buffer);   // malloc may have grown the memory
+-
+-                var properArray = new Uint8Array(uInt8Array);
+-
+-                for (var iii = 0; iii < len; iii++) {
+-                    H8[iii + fileOnWasmHeap + 8] = properArray[iii];
+-                }
+-
+-                var LEN123 = new Uint8Array(4);
+-                LEN123[0] = len % 256;
+-                len -= LEN123[0];
+-                len /= 256;
+-                LEN123[1] = len % 256;
+-                len -= LEN123[1];
+-                len /= 256;
+-                LEN123[2] = len % 256;
+-                len -= LEN123[2];
+-                len /= 256;
+-                LEN123[3] = len % 256;
+-                len -= LEN123[3];
+-                len /= 256;
+-                H8.set(LEN123, fileOnWasmHeap + 4);
+-
+-		var headers = Uint8Array.from(Array.from(xhr.getAllResponseHeaders()).map(letter => letter.charCodeAt(0)));
+-		len = headers.byteLength;
+-                var headersOnWasmHeap = _malloc(len + 8);
+-                H8 = new Uint8Array(wasmMemory.buffer);   // malloc may have grown the memory
+-                for (var iii = 0; iii < len; iii++) {
+-                    H8[iii + headersOnWasmHeap + 8] = headers[iii];
+-                }
+-
+-                LEN123 = new Uint8Array(4);
+-                LEN123[0] = len % 256;
+-                len -= LEN123[0];
+-                len /= 256;
+-                LEN123[1] = len % 256;
+-                len -= LEN123[1];
+-                len /= 256;
+-                LEN123[2] = len % 256;
+-                len -= LEN123[2];
+-                len /= 256;
+-                LEN123[3] = len % 256;
+-                len -= LEN123[3];
+-                len /= 256;
+-                H8.set(LEN123, headersOnWasmHeap + 4);
+-
+-                var st123 = xhr.status;
+-                var STAT123 = new Uint8Array(4);
+-                STAT123[0] = st123 % 256; st123 -= STAT123[0]; st123 /= 256;
+-                STAT123[1] = st123 % 256; st123 -= STAT123[1]; st123 /= 256;
+-                STAT123[2] = st123 % 256; st123 -= STAT123[2]; st123 /= 256;
+-                STAT123[3] = st123 % 256;
+-                H8.set(STAT123, headersOnWasmHeap + 0);
+-
+-		len = headersOnWasmHeap;
+-                LEN123 = new Uint8Array(4);
+-                LEN123[0] = len % 256;
+-                len -= LEN123[0];
+-                len /= 256;
+-                LEN123[1] = len % 256;
+-                len -= LEN123[1];
+-                len /= 256;
+-                LEN123[2] = len % 256;
+-                len -= LEN123[2];
+-                len /= 256;
+-                LEN123[3] = len % 256;
+-                len -= LEN123[3];
+-                len /= 256;
+-                H8.set(LEN123, fileOnWasmHeap);
+-
+-                return fileOnWasmHeap;
+-            },
+-            path.c_str(), n, z, "HEAD");
+-
+-        i = 0;
+-
+-        for (auto h : headers) {
+-            free(z[i]);
+-            i++;
+-            free(z[i]);
+-            i++;
+-        }
+-        free(z);
+-
+-        if (!exe) {
+-            res = make_uniq<HTTPResponse>(HTTPStatusCode::NotFound_404);
+-            res->reason = "Please consult the browser console for details, might be potentially a CORS error";
+-        } else {
+-            res = duckdb::make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+-
+-		uint64_t next = 0;
+-	{
+-            uint64_t LEN = 0;	
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[3];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[2];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[1];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[0];
+-		next = LEN;
+-	}
+-		uint64_t len = 0;
+-	{
+-            uint64_t LEN = 0;	
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[3 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[2 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[1 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[0 + 4];
+-		len = LEN;
+-	}
+-
+-		uint64_t len_headers = 0;
+-	{
+-            uint64_t LEN = 0;	
+-            LEN *= 256;
+-            LEN += ((uint8_t *)next)[3 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)next)[2 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)next)[1 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)next)[0 + 4];
+-		len_headers = LEN;
+-	}
+-		
+-			int32_t status_code = 0;
+-		status_code |= static_cast<uint8_t>((((uint8_t *)next)[0]));
+-		status_code |= static_cast<uint8_t>((((uint8_t *)next)[1])) << 8;
+-		status_code |= static_cast<uint8_t>((((uint8_t *)next)[2])) << 16;
+-		status_code |= static_cast<uint8_t>((((uint8_t *)next)[3])) << 24;
+-		if (status_code != 0) {
+-		    res->status = HTTPUtil::ToStatusCode(status_code);
+-		    res->reason = HTTPUtil::GetStatusMessage(res->status);
+-		}
+-
+-		char * ptr = reinterpret_cast<char*>(next) ;
+-
+-		ParseResponseHeaders(string(ptr + 8, len_headers), res->headers);
+-
+-            res->body = string(exe + 8, len);
+-            /*
+-                        if (info.content_handler) {
+-                            info.content_handler((const unsigned char *)exe + 4, LEN);
+-                        }
+-            */
+-
+-            free(exe);
+-            free(ptr);
++    unique_ptr<HTTPResponse> Get(GetRequestInfo &info) override {
++        bool ok = false;
++        auto res = HostFetch("GET", info.url, info.headers, nullptr, 0, ok);
++        if (ok && info.content_handler) {
++            info.content_handler(reinterpret_cast<const unsigned char *>(res->body.data()), res->body.size());
+         }
+-        // clang-format on
+-
+         return res;
+     }
+-    unique_ptr<HTTPResponse> Post(PostRequestInfo &info) override {
+-        unique_ptr<HTTPResponse> res;
+-
+-        string path = info.url;
+-        if (path[0] == '/') path = host_port + info.url;
+-
+-        if (!web::experimental_s3_tables_global_proxy.empty()) {
+-            if (info.url.rfind(web::experimental_s3_tables_global_proxy, 0) != 0) {
+-                auto id_table = path.find("--table-s3.s3.");
+-                auto id_aws = path.find(".amazonaws.com/");
+-                if (id_table != std::string::npos && id_aws != std::string::npos && id_table < id_aws) {
+-                    path = web::experimental_s3_tables_global_proxy + path.substr(8);
+-                }
+-            }
+-        }
+-        if ((path.rfind("https://", 0) != 0) && (path.rfind("http://", 0) != 0)) {
+-            path = "https://" + path;
+-        }
+-        const auto &headers = info.headers;
+-        int n = 0;
+-        for (auto h : headers) {
+-            n++;
+-        }
+-
+-        char **z = (char **)(void *)malloc(n * 4 * 2);
+-
+-        int i = 0;
+-        for (auto h : headers) {
+-            z[i] = (char *)malloc(h.first.size() * 4 + 1);
+-            memset(z[i], 0, h.first.size() * 4 + 1);
+-            memcpy(z[i], h.first.c_str(), h.first.size());
+-            i++;
+-            z[i] = (char *)malloc(h.second.size() * 4 + 1);
+-            memset(z[i], 0, h.second.size() * 4 + 1);
+-            memcpy(z[i], h.second.c_str(), h.second.size());
+-            i++;
+-        }
+ 
+-        const int buffer_length = info.buffer_in_len;
+-        char *payload = (char *)malloc(buffer_length);
+-        memcpy(payload, info.buffer_in, buffer_length);
+-
+-        // clang-format off
+-        char *exe = NULL;
+-        exe = (char *)EM_ASM_PTR(
+-            {
+-                var url = (UTF8ToString($0));
+-                // threads: the memory is shared and growable, cached HEAP views may be stale in this worker; take fresh ones
+-                var H8 = new Uint8Array(wasmMemory.buffer); var H32 = new Int32Array(wasmMemory.buffer);
+-                if (typeof XMLHttpRequest === "undefined") {
+-                    return 0;
+-                }
+-                const xhr = new XMLHttpRequest();
+-		if (false && url.startsWith("http://")) {
+-			url = "https://" + url.substr(7);
+-		}
+-                xhr.open(UTF8ToString($3), url, false);
+-                xhr.responseType = "arraybuffer";
+-
+-                var i = 0;
+-                var len = $1;
+-                while (i < len*2) {
+-                    var ptr1 = H32[($2)/4 + i ];
+-                    var ptr2 = H32[($2)/4 + i + 1];
+-
+-                    try {
+-			var z = encodeURI(UTF8ToString(ptr1));
+-			if (z === "Host") z = "X-Host-Override";
+-			if (z === "User-Agent") {}
+-			else if (z.toLowerCase() === "authorization") {
+-                        	xhr.setRequestHeader(z, UTF8ToString(ptr2));
+-			} else {
+-				
+-                        	xhr.setRequestHeader(z, encodeURI(UTF8ToString(ptr2)));
+-			}
+-                    } catch (error) {
+-                console.warn("Error while performing XMLHttpRequest.setRequestHeader()", error);
+-                    }
+-                    i += 2;
+-                }
+-
+-//xhr.setRequestHeader("Content-Type", "application/octet-stream");
+-//xhr.setRequestHeader("Content-Type", "text/json");
+-                try {
+-			var post_payload = new Uint8Array($5);
+-
+-			for (var iii = 0; iii < $5; iii++) {
+-				post_payload[iii] = H8[iii + $4];
+-			}
+-			xhr.send(post_payload);
+-                } catch {
+-                    return 0;
+-                }
+-                if (xhr.status === 0) return 0;
+-                var uInt8Array = xhr.response;
+-                if (!uInt8Array) uInt8Array = new ArrayBuffer(0);
+-
+-                var len = uInt8Array.byteLength;
+-                var fileOnWasmHeap = _malloc(len + 8);
+-                H8 = new Uint8Array(wasmMemory.buffer);   // malloc may have grown the memory
+-
+-                var properArray = new Uint8Array(uInt8Array);
+-
+-                for (var iii = 0; iii < len; iii++) {
+-                    H8[iii + fileOnWasmHeap + 8] = properArray[iii];
+-                }
+-                var LEN123 = new Uint8Array(4);
+-                LEN123[0] = len % 256;
+-                len -= LEN123[0];
+-                len /= 256;
+-                LEN123[1] = len % 256;
+-                len -= LEN123[1];
+-                len /= 256;
+-                LEN123[2] = len % 256;
+-                len -= LEN123[2];
+-                len /= 256;
+-                LEN123[3] = len % 256;
+-                len -= LEN123[3];
+-                len /= 256;
+-                H8.set(LEN123, fileOnWasmHeap + 4);
+-                var st123 = xhr.status;
+-                var STAT123 = new Uint8Array(4);
+-                STAT123[0] = st123 % 256; st123 -= STAT123[0]; st123 /= 256;
+-                STAT123[1] = st123 % 256; st123 -= STAT123[1]; st123 /= 256;
+-                STAT123[2] = st123 % 256; st123 -= STAT123[2]; st123 /= 256;
+-                STAT123[3] = st123 % 256;
+-                H8.set(STAT123, fileOnWasmHeap + 0);
+-                return fileOnWasmHeap;
+-            },
+-            path.c_str(), n, z, "POST", payload, buffer_length);
+-        // clang-format on
+-
+-        free(payload);
+-
+-        i = 0;
+-        for (auto h : headers) {
+-            free(z[i]);
+-            i++;
+-            free(z[i]);
+-            i++;
+-        }
+-        free(z);
+-
+-        if (!exe) {
+-            res = make_uniq<HTTPResponse>(HTTPStatusCode::NotFound_404);
+-            res->reason = "Please consult the browser console for details, might be potentially a CORS error";
+-        } else {
+-            res = duckdb::make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+-            int32_t status_code = 0;
+-            status_code |= static_cast<uint8_t>((((uint8_t *)exe)[0]));
+-            status_code |= static_cast<uint8_t>((((uint8_t *)exe)[1])) << 8;
+-            status_code |= static_cast<uint8_t>((((uint8_t *)exe)[2])) << 16;
+-            status_code |= static_cast<uint8_t>((((uint8_t *)exe)[3])) << 24;
+-            if (status_code != 0) {
+-                res->status = HTTPUtil::ToStatusCode(status_code);
+-                res->reason = HTTPUtil::GetStatusMessage(res->status);
+-            }
+-            uint64_t LEN = 0;
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[3 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[2 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[1 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[0 + 4];
+-            res->body = string(exe + 8, LEN);
+-
+-            if (status_code >= 200 && status_code < 300) {
+-                info.buffer_out += string(exe + 8, LEN);
+-            }
++    //! HEAD and DELETE carry no content handler upstream — the callback exists
++    //! only on GetRequestInfo — so the body is returned and nothing streams it.
++    unique_ptr<HTTPResponse> Head(HeadRequestInfo &info) override {
++        bool ok = false;
++        return HostFetch("HEAD", info.url, info.headers, nullptr, 0, ok);
++    }
+ 
+-            free(exe);
++    unique_ptr<HTTPResponse> Post(PostRequestInfo &info) override {
++        bool ok = false;
++        auto res = HostFetch("POST", info.url, info.headers, reinterpret_cast<const char *>(info.buffer_in),
++                             info.buffer_in_len, ok);
++        if (ok && res->status >= HTTPStatusCode::OK_200 && res->status < HTTPStatusCode::MultipleChoices_300) {
++            info.buffer_out += res->body;
+         }
+-
+         return res;
+     }
+-    unique_ptr<HTTPResponse> Put(PutRequestInfo &info) override {
+-        unique_ptr<HTTPResponse> res;
+-
+-        string path = info.url;
+-        if (path[0] == '/') path = host_port + info.url;
+-
+-        if (!web::experimental_s3_tables_global_proxy.empty()) {
+-            if (info.url.rfind(web::experimental_s3_tables_global_proxy, 0) != 0) {
+-                auto id_table = path.find("--table-s3.s3.");
+-                auto id_aws = path.find(".amazonaws.com/");
+-                if (id_table != std::string::npos && id_aws != std::string::npos && id_table < id_aws) {
+-                    path = web::experimental_s3_tables_global_proxy + path.substr(8);
+-                }
+-            }
+-        }
+-        if ((path.rfind("https://", 0) != 0) && (path.rfind("http://", 0) != 0)) {
+-            path = "https://" + path;
+-        }
+-
+-        const auto &headers = info.headers;
+-        int n = 0;
+-        for (auto h : headers) {
+-            n++;
+-        }
+-
+-        char **z = (char **)(void *)malloc(n * 4 * 2);
+-
+-        int i = 0;
+-        for (auto h : headers) {
+-            z[i] = (char *)malloc(h.first.size() * 4 + 1);
+-            memset(z[i], 0, h.first.size() * 4 + 1);
+-            memcpy(z[i], h.first.c_str(), h.first.size());
+-            i++;
+-            z[i] = (char *)malloc(h.second.size() * 4 + 1);
+-            memset(z[i], 0, h.second.size() * 4 + 1);
+-            memcpy(z[i], h.second.c_str(), h.second.size());
+-            i++;
+-        }
+-
+-        const int buffer_length = info.buffer_in_len;
+-        char *payload = (char *)malloc(buffer_length);
+-        memcpy(payload, info.buffer_in, buffer_length);
+-
+-        // clang-format off
+-        char *exe = NULL;
+-        exe = (char *)EM_ASM_PTR(
+-            {
+-                var url = (UTF8ToString($0));
+-                // threads: the memory is shared and growable, cached HEAP views may be stale in this worker; take fresh ones
+-                var H8 = new Uint8Array(wasmMemory.buffer); var H32 = new Int32Array(wasmMemory.buffer);
+-                if (typeof XMLHttpRequest === "undefined") {
+-                    return 0;
+-                }
+-                const xhr = new XMLHttpRequest();
+-		if (false && url.startsWith("http://")) {
+-			url = "https://" + url.substr(7);
+-		}
+-                xhr.open(UTF8ToString($3), url, false);
+-                xhr.responseType = "arraybuffer";
+-
+-                var i = 0;
+-                var len = $1;
+-                var hasContentType = false;
+-                while (i < len*2) {
+-                    var ptr1 = H32[($2)/4 + i ];
+-                    var ptr2 = H32[($2)/4 + i + 1];
+-
+-                    try {
+-			var z = encodeURI(UTF8ToString(ptr1));
+-			if (z === "Host") z = "X-Host-Override";
+-			if (z.toLowerCase() === "content-type") hasContentType = true;
+-			if (z === "User-Agent") {}
+-			else if (z.toLowerCase() === "authorization") {
+-                        	xhr.setRequestHeader(z, UTF8ToString(ptr2));
+-			} else {
+-				
+-                        	xhr.setRequestHeader(z, encodeURI(UTF8ToString(ptr2)));
+-			}
+-                    } catch (error) {
+-                console.warn("Error while performing XMLHttpRequest.setRequestHeader()", error);
+-                    }
+-                    i += 2;
+-                }
+-
+-                // s3fs signs "Content-Type: application/octet-stream" into the SigV4
+-                // canonical request but omits it from the header map for that default
+-                // value; XHR will not add a Content-Type for a Uint8Array body, so the
+-                // signed header would never be sent -> SignatureDoesNotMatch. Re-add it
+-                // when the loop above did not already send one (keeps signed == sent,
+-                // and stays correct once httpfs emits the header itself).
+-                if (!hasContentType) {
+-                    try { xhr.setRequestHeader("Content-Type", "application/octet-stream"); } catch (error) {}
+-                }
+-                try {
+-			var post_payload = new Uint8Array($5);
+-
+-			for (var iii = 0; iii < $5; iii++) {
+-				post_payload[iii] = H8[iii + $4];
+-			}
+-			xhr.send(post_payload);
+-                } catch {
+-                    return 0;
+-                }
+-                if (xhr.status === 0) return 0;
+-                // Same layout as GET: the body buffer, whose first 4 bytes point at a headers buffer
+-                // carrying the HTTP status and every response header. S3 uploads read the ETag header;
+-                // JSON APIs such as S3 Tables CreateTableBucket read the body.
+-                var uInt8Array = xhr.response;
+-                if (!uInt8Array) uInt8Array = new ArrayBuffer(0);
+-
+-                var len = uInt8Array.byteLength;
+-                var fileOnWasmHeap = _malloc(len + 8);
+-                H8 = new Uint8Array(wasmMemory.buffer);   // malloc may have grown the memory
+-
+-                var properArray = new Uint8Array(uInt8Array);
+-
+-                for (var iii = 0; iii < len; iii++) {
+-                    H8[iii + fileOnWasmHeap + 8] = properArray[iii];
+-                }
+-                var LEN123 = new Uint8Array(4);
+-                LEN123[0] = len % 256;
+-                len -= LEN123[0];
+-                len /= 256;
+-                LEN123[1] = len % 256;
+-                len -= LEN123[1];
+-                len /= 256;
+-                LEN123[2] = len % 256;
+-                len -= LEN123[2];
+-                len /= 256;
+-                LEN123[3] = len % 256;
+-                len -= LEN123[3];
+-                len /= 256;
+-                H8.set(LEN123, fileOnWasmHeap + 4);
+-
+-                var headers = Uint8Array.from(Array.from(xhr.getAllResponseHeaders()).map(letter => letter.charCodeAt(0)));
+-                len = headers.byteLength;
+-                var headersOnWasmHeap = _malloc(len + 8);
+-                H8 = new Uint8Array(wasmMemory.buffer);   // malloc may have grown the memory
+-                for (var iii = 0; iii < len; iii++) {
+-                    H8[iii + headersOnWasmHeap + 8] = headers[iii];
+-                }
+-
+-                LEN123 = new Uint8Array(4);
+-                LEN123[0] = len % 256;
+-                len -= LEN123[0];
+-                len /= 256;
+-                LEN123[1] = len % 256;
+-                len -= LEN123[1];
+-                len /= 256;
+-                LEN123[2] = len % 256;
+-                len -= LEN123[2];
+-                len /= 256;
+-                LEN123[3] = len % 256;
+-                len -= LEN123[3];
+-                len /= 256;
+-                H8.set(LEN123, headersOnWasmHeap + 4);
+-
+-                var st123 = xhr.status;
+-                var STAT123 = new Uint8Array(4);
+-                STAT123[0] = st123 % 256; st123 -= STAT123[0]; st123 /= 256;
+-                STAT123[1] = st123 % 256; st123 -= STAT123[1]; st123 /= 256;
+-                STAT123[2] = st123 % 256; st123 -= STAT123[2]; st123 /= 256;
+-                STAT123[3] = st123 % 256;
+-                H8.set(STAT123, headersOnWasmHeap + 0);
+-
+-                len = headersOnWasmHeap;
+-                LEN123 = new Uint8Array(4);
+-                LEN123[0] = len % 256;
+-                len -= LEN123[0];
+-                len /= 256;
+-                LEN123[1] = len % 256;
+-                len -= LEN123[1];
+-                len /= 256;
+-                LEN123[2] = len % 256;
+-                len -= LEN123[2];
+-                len /= 256;
+-                LEN123[3] = len % 256;
+-                len -= LEN123[3];
+-                len /= 256;
+-                H8.set(LEN123, fileOnWasmHeap);
+-
+-                return fileOnWasmHeap;
+-            },
+-            path.c_str(), n, z, "PUT", payload, buffer_length);
+-        // clang-format on
+-
+-        free(payload);
+-
+-        i = 0;
+-        for (auto h : headers) {
+-            free(z[i]);
+-            i++;
+-            free(z[i]);
+-            i++;
+-        }
+-        free(z);
+-
+-        if (!exe) {
+-            res = make_uniq<HTTPResponse>(HTTPStatusCode::NotFound_404);
+-            res->reason = "Please consult the browser console for details, might be potentially a CORS error";
+-        } else {
+-            res = duckdb::make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+-            char *headers_block = reinterpret_cast<char *>(static_cast<uintptr_t>(ReadLittleEndian32(exe)));
+-            uint32_t body_length = ReadLittleEndian32(exe + 4);
+-            int32_t status_code = static_cast<int32_t>(ReadLittleEndian32(headers_block));
+-            uint32_t headers_length = ReadLittleEndian32(headers_block + 4);
+-            if (status_code != 0) {
+-                res->status = HTTPUtil::ToStatusCode(status_code);
+-                res->reason = HTTPUtil::GetStatusMessage(res->status);
+-            }
+-            ParseResponseHeaders(string(headers_block + 8, headers_length), res->headers);
+-            res->body = string(exe + 8, body_length);
+-
+-            free(exe);
+-            free(headers_block);
+-        }
+ 
+-        return res;
++    unique_ptr<HTTPResponse> Put(PutRequestInfo &info) override {
++        bool ok = false;
++        return HostFetch("PUT", info.url, info.headers, reinterpret_cast<const char *>(info.buffer_in),
++                         info.buffer_in_len, ok);
+     }
++
+     unique_ptr<HTTPResponse> Options(OptionsRequestInfo &info) override {
+         // FIXME: implement OPTIONS requests
+         throw NotImplementedException("OPTIONS requests are not supported in DuckDB-Wasm");
+     }
+-    unique_ptr<HTTPResponse> Delete(DeleteRequestInfo &info) override {
+-        unique_ptr<HTTPResponse> res;
+ 
+-        string path = info.url;
+-        if (path[0] == '/') path = host_port + info.url;
+-
+-        if (!web::experimental_s3_tables_global_proxy.empty()) {
+-            if (info.url.rfind(web::experimental_s3_tables_global_proxy, 0) != 0) {
+-                auto id_table = path.find("--table-s3.s3.");
+-                auto id_aws = path.find(".amazonaws.com/");
+-                if (id_table != std::string::npos && id_aws != std::string::npos && id_table < id_aws) {
+-                    path = web::experimental_s3_tables_global_proxy + path.substr(8);
+-                }
+-            }
+-        }
+-        if ((path.rfind("https://", 0) != 0) && (path.rfind("http://", 0) != 0)) {
+-            path = "https://" + path;
+-        }
+-
+-        const auto &headers = info.headers;
+-        int n = 0;
+-        for (auto h : headers) {
+-            n++;
+-        }
+-
+-        char **z = (char **)(void *)malloc(n * 4 * 2);
+-
+-        int i = 0;
+-        for (auto h : headers) {
+-            z[i] = (char *)malloc(h.first.size() * 4 + 1);
+-            memset(z[i], 0, h.first.size() * 4 + 1);
+-            memcpy(z[i], h.first.c_str(), h.first.size());
+-            i++;
+-            z[i] = (char *)malloc(h.second.size() * 4 + 1);
+-            memset(z[i], 0, h.second.size() * 4 + 1);
+-            memcpy(z[i], h.second.c_str(), h.second.size());
+-            i++;
+-        }
+-
+-        // clang-format off
+-        char *exe = NULL;
+-        exe = (char *)EM_ASM_PTR(
+-            {
+-                var url = (UTF8ToString($0));
+-                // threads: the memory is shared and growable, cached HEAP views may be stale in this worker; take fresh ones
+-                var H8 = new Uint8Array(wasmMemory.buffer); var H32 = new Int32Array(wasmMemory.buffer);
+-                if (typeof XMLHttpRequest === "undefined") {
+-                    return 0;
+-                }
+-                const xhr = new XMLHttpRequest();
+-		if (false && url.startsWith("http://")) {
+-			url = "https://" + url.substr(7);
+-		}
+-                xhr.open(UTF8ToString($3), url, false);
+-                xhr.responseType = "arraybuffer";
+-
+-                var i = 0;
+-                var len = $1;
+-                while (i < len*2) {
+-                    var ptr1 = H32[($2)/4 + i ];
+-                    var ptr2 = H32[($2)/4 + i + 1];
+-
+-                    try {
+-			var z = encodeURI(UTF8ToString(ptr1));
+-			if (z === "Host") z = "X-Host-Override";
+-			if (z === "User-Agent") {}
+-			else if (z.toLowerCase() === "authorization") {
+-                        	xhr.setRequestHeader(z, UTF8ToString(ptr2));
+-			} else {
+-				
+-                        	xhr.setRequestHeader(z, encodeURI(UTF8ToString(ptr2)));
+-			}
+-                    } catch (error) {
+-                console.warn("Error while performing XMLHttpRequest.setRequestHeader()", error);
+-                    }
+-                    i += 2;
+-                }
+-
+-                try {
+-                    xhr.send(null);
+-                } catch {
+-                    return 0;
+-                }
+-                if (xhr.status === 0) return 0;
+-                var uInt8Array = xhr.response;
+-                if (!uInt8Array) uInt8Array = new ArrayBuffer(0);
+-
+-                var len = uInt8Array.byteLength;
+-                var fileOnWasmHeap = _malloc(len + 8);
+-                H8 = new Uint8Array(wasmMemory.buffer);   // malloc may have grown the memory
+-
+-                var properArray = new Uint8Array(uInt8Array);
+-
+-                for (var iii = 0; iii < len; iii++) {
+-                    H8[iii + fileOnWasmHeap + 8] = properArray[iii];
+-                }
+-                var LEN123 = new Uint8Array(4);
+-                LEN123[0] = len % 256;
+-                len -= LEN123[0];
+-                len /= 256;
+-                LEN123[1] = len % 256;
+-                len -= LEN123[1];
+-                len /= 256;
+-                LEN123[2] = len % 256;
+-                len -= LEN123[2];
+-                len /= 256;
+-                LEN123[3] = len % 256;
+-                len -= LEN123[3];
+-                len /= 256;
+-                H8.set(LEN123, fileOnWasmHeap + 4);
+-                var st123 = xhr.status;
+-                var STAT123 = new Uint8Array(4);
+-                STAT123[0] = st123 % 256; st123 -= STAT123[0]; st123 /= 256;
+-                STAT123[1] = st123 % 256; st123 -= STAT123[1]; st123 /= 256;
+-                STAT123[2] = st123 % 256; st123 -= STAT123[2]; st123 /= 256;
+-                STAT123[3] = st123 % 256;
+-                H8.set(STAT123, fileOnWasmHeap + 0);
+-                return fileOnWasmHeap;
+-            },
+-            path.c_str(), n, z, "DELETE");
+-        // clang-format on
+-
+-        i = 0;
+-        for (auto h : headers) {
+-            free(z[i]);
+-            i++;
+-            free(z[i]);
+-            i++;
+-        }
+-        free(z);
+-
+-        if (!exe) {
+-            res = make_uniq<HTTPResponse>(HTTPStatusCode::NotFound_404);
+-            res->reason = "Please consult the browser console for details, might be potentially a CORS error";
+-        } else {
+-            res = duckdb::make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
+-            int32_t status_code = 0;
+-            status_code |= static_cast<uint8_t>((((uint8_t *)exe)[0]));
+-            status_code |= static_cast<uint8_t>((((uint8_t *)exe)[1])) << 8;
+-            status_code |= static_cast<uint8_t>((((uint8_t *)exe)[2])) << 16;
+-            status_code |= static_cast<uint8_t>((((uint8_t *)exe)[3])) << 24;
+-            if (status_code != 0) {
+-                res->status = HTTPUtil::ToStatusCode(status_code);
+-                res->reason = HTTPUtil::GetStatusMessage(res->status);
+-            }
+-            uint64_t LEN = 0;
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[3 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[2 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[1 + 4];
+-            LEN *= 256;
+-            LEN += ((uint8_t *)exe)[0 + 4];
+-            res->body = string(exe + 8, LEN);
+-            /*
+-                        if (info.content_handler) {
+-                            info.content_handler((const unsigned char *)exe + 4, LEN);
+-                        }
+-            */
+-
+-            free(exe);
+-        }
+-
+-        return res;
++    unique_ptr<HTTPResponse> Delete(DeleteRequestInfo &info) override {
++        bool ok = false;
++        return HostFetch("DELETE", info.url, info.headers, nullptr, 0, ok);
+     }
+ };
+ 
+-unique_ptr<HTTPClient> HTTPWasmUtil::InitializeClient(HTTPParams &, const string &proto_host_port) {
++unique_ptr<HTTPClient> HTTPWasmUtil::InitializeClient(HTTPParams &http_params, const string &proto_host_port) {
+     return make_uniq<HTTPWasmClient>(proto_host_port);
+ }
+ 
+@@ -1116,9 +193,11 @@ static void RegisterHTTPWasmClient(DatabaseInstance &db) { db.config.SetHTTPUtil
+ 
+ }  // namespace duckdb
+ 
+-//! The HTTP client of DuckDB-Wasm, on XMLHttpRequest in browsers and a child process in NodeJS. It takes the place of
+-//! DuckDB's httplib capability, which is not linked, and registers under the same name for every database opened
+-//! afterwards. Extensions such as httpfs use it through HTTPUtil and provide no client of their own.
++//! The HTTP client of DuckDB-Wasm: the host's fetch, suspended through JSPI. It
++//! takes the place of DuckDB's httplib capability, which is not linked, and
++//! registers under the same name for every database opened afterwards.
++//! Extensions such as httpfs and quack reach it through HTTPUtil and provide no
++//! client of their own.
+ extern "C" int32_t duckdb_extension_httplib_describe(duckdb_extension_descriptor *descriptor) {
+     if (descriptor->version < 2) {
+         descriptor->set_error(descriptor, "httplib needs descriptor layout 2");

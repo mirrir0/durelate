@@ -421,6 +421,44 @@ There is also an explicit form, `POST /graphs/:id/federate/:name/apply`, which
 sends one statement and one parameter set per row. It is what a write-back is
 when the caller would rather say it than infer it.
 
+### Peers — writing through a live link
+
+A federated link cannot do two things, both because the write happens after the
+statement: a statement cannot write to the peer *while it runs*, and no
+transaction can span two databases. `duckdb` has a third kind of link that can,
+over quack, DuckDB's own client/server protocol.
+
+A mount copies bytes. A federated link copies rows. A **peer** copies nothing and
+sends the statement: the other object's catalog answers it, with its own
+transaction manager behind it.
+
+```sh
+# the owner's token, then attach
+TOKEN=$(curl -s $BASE/graphs/$WAREHOUSE/quack/token -H "authorization: Bearer $WAREHOUSE_OWNER" | jq -r .token)
+
+curl -s -X POST $BASE/graphs/$ANALYST/peer -H "authorization: Bearer $ANALYST_OWNER" \
+  -d '{"alias":"warehouse","url":"quack:'"$HOST"':443","token":"'"$TOKEN"'",
+       "headers":{"X-Durelate-Graph":"'"$WAREHOUSE"'"}}'
+
+curl -s -X POST $BASE/graphs/$ANALYST/query -H "authorization: Bearer $ANALYST_OWNER" \
+  -H 'content-type: application/json' \
+  -d '{"statement":"INSERT INTO warehouse.shipment VALUES (3, '\''Algeciras'\'')"}'
+```
+
+The row is in the warehouse when the statement returns, and `BEGIN` … `ROLLBACK`
+around it leaves nothing behind — on the other object.
+
+The header is not a detail. Quack's client posts to `/quack` on the host it was
+given and carries no graph in the URL, so the graph travels in a header the
+client's secret adds. That is why `POST /quack` is a root route and why no part
+of quack had to be changed to address one object among many.
+
+Two things about the transport are worth knowing. DuckDB's HTTP client is
+synchronous, and a Worker has nothing to block on — so the module suspends the
+wasm stack on `fetch` with JSPI, and only statements that can reach a peer take
+that path. And a peer is a link, not a snapshot: it is held in memory, and an
+object that restarts has to be told to attach again.
+
 `examples/federation/` runs the whole thing — a warehouse, a social graph and an
 analytics database, joined in one statement and written back to both.
 
@@ -437,6 +475,7 @@ analytics database, joined in one statement and written back to both.
 | restore in place | yes | **no** (`501`) | yes | yes |
 | mount a peer's snapshot | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
 | link a live peer | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
+| attach a peer over quack | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
 | fold | checkpoint + slot reclaim | `CHECKPOINT` | nothing | `CHECKPOINT` |
 | schema shape | `graph` | `relational` | `relational` | `relational` |
 | bundle | 3.1 MB gzipped | ~7 MB compressed | none | 6.2 MB gzipped |

@@ -87,10 +87,22 @@ index 254cd2b..8c8879f 100644
  
  } // namespace duckdb
 diff --git a/src/include/quack_server.hpp b/src/include/quack_server.hpp
-index e139d15..665f3ea 100644
+index e139d15..5c59cdf 100644
 --- a/src/include/quack_server.hpp
 +++ b/src/include/quack_server.hpp
-@@ -173,10 +173,15 @@ public:
+@@ -128,7 +128,10 @@ struct CacheExpiresLater {
+ 
+ class QuackServer {
+ public:
+-	explicit QuackServer(ClientContext &context_p, const QuackUri &uri_p, const string &token_p);
++	//! `hmac_key_p` is the server's HMAC key. Empty means "derive it from the
++	//! database's encryption util"; a host with its own entropy source supplies it.
++	explicit QuackServer(ClientContext &context_p, const QuackUri &uri_p, const string &token_p,
++	                     const string &hmac_key_p = string());
+ 	virtual ~QuackServer();
+ 
+ 	//! Stop accepting new connections (close the listener socket) without
+@@ -173,10 +176,15 @@ public:
  		return active_connections.size();
  	}
  
@@ -107,7 +119,7 @@ index e139d15..665f3ea 100644
  	//! Decode and answer one request. Fills `record`, when given, with what the log row needs as far as it got.
  	unique_ptr<QuackMessage> DispatchMessage(DatabaseInstance &db, MemoryStream &read_stream,
  	                                         optional_ptr<QuackRequestLogRecord> record);
-@@ -212,6 +217,7 @@ private:
+@@ -212,6 +220,7 @@ private:
  	string server_hmac_key;
  };
  
@@ -115,7 +127,7 @@ index e139d15..665f3ea 100644
  class HttpQuackServer : public QuackServer {
  public:
  	//! Listens over HTTPS when `uri_p.Ssl()`, using the PEM files given (both or neither); without them
-@@ -231,5 +237,6 @@ private:
+@@ -231,5 +240,6 @@ private:
  	mutex state_lock;
  	atomic<QuackServerState> server_state {QuackServerState::UNINITIALIZED};
  };
@@ -209,8 +221,102 @@ index 23e1162..d878531 100644
  
  	loader.RegisterFunction(QuackParseUriFunction::GetFunction());
  
+diff --git a/src/quack_random.cpp b/src/quack_random.cpp
+index d770168..e688cf7 100644
+--- a/src/quack_random.cpp
++++ b/src/quack_random.cpp
+@@ -15,7 +15,20 @@ string QuackHexEncode(const_data_ptr_t bytes, idx_t n) {
+ 	return result;
+ }
+ 
++#ifdef DUCKDB_WASM
++//! Fill `out` with `byte_count` random bytes, hex encoded. Provided by the host,
++//! which has a CSPRNG; the database's encryption util has no entropy source in
++//! wasm and refuses to invent one.
++extern "C" int duckdb_web_random_hex(char *out, int byte_count);
++#endif
++
+ string QuackRandomToken(DatabaseInstance &db) {
++#ifdef DUCKDB_WASM
++	string host_token(QUACK_TOKEN_BYTES * 2, '\0');
++	if (duckdb_web_random_hex(host_token.data(), QUACK_TOKEN_BYTES) == QUACK_TOKEN_BYTES) {
++		return host_token;
++	}
++#endif
+ 	auto encryption_util = db.GetEncryptionUtil(false);
+ 	auto metadata = make_uniq<EncryptionStateMetadata>(EncryptionTypes::GCM, QUACK_TOKEN_BYTES,
+ 	                                                   EncryptionTypes::EncryptionVersion::NONE);
+diff --git a/src/quack_server.cpp b/src/quack_server.cpp
+index d4d8192..bced128 100644
+--- a/src/quack_server.cpp
++++ b/src/quack_server.cpp
+@@ -208,10 +208,13 @@ void QuackServer::ValidateToken(const string &token) {
+ 	}
+ }
+ 
+-QuackServer::QuackServer(ClientContext &context_p, const QuackUri &uri_p, const string &token_p)
++QuackServer::QuackServer(ClientContext &context_p, const QuackUri &uri_p, const string &token_p,
++                         const string &hmac_key_p)
+     : db_ptr(context_p.db), uri(uri_p), token(token_p) {
+ 	ValidateToken(token);
+-	server_hmac_key = QuackRandomToken(*context_p.db);
++	// DuckDB-Wasm has no entropy source, and its encryption util refuses to
++	// pretend it has one; the host passes a key from the platform's CSPRNG.
++	server_hmac_key = hmac_key_p.empty() ? QuackRandomToken(*context_p.db) : hmac_key_p;
+ }
+ 
+ QuackServer::~QuackServer() {
+@@ -254,7 +257,12 @@ void QuackServer::DestroyCachesDetached(vector<unique_ptr<QuackResultCache>> doo
+ 		return;
+ 	}
+ 	// the thread owns only the doomed caches (plus the db keeping their buffers valid), never the server
++#ifdef DUCKDB_WASM
++	// no threads: the caches are released here, before this scope ends
++	doomed.clear();
++#else
+ 	std::thread([db = std::move(db), doomed = std::move(doomed)] {}).detach();
++#endif
+ }
+ 
+ vector<QuackConnectionSnapshot> QuackServer::GetActiveConnectionSnap() {
+@@ -701,7 +709,14 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
+ 			connection.query_started_at = Timestamp::GetCurrentTimestamp();
+ 		}
+ 
++#ifdef DUCKDB_WASM
++		// Single-threaded: the producer runs inline below, so nothing can drain the
++		// buffer while it fills. Capacity 0 means unbounded, which is what lets the
++		// statement finish instead of blocking on a consumer that cannot exist.
++		auto stream = make_shared_ptr<QuackResultStream>(0);
++#else
+ 		auto stream = make_shared_ptr<QuackResultStream>(QuackServerStreamBufferBytes(db));
++#endif
+ 		// Internal catalog traffic carries uuid 0. It must never displace the client's retained result.
+ 		bool client_query = prepare_request_message.QueryUUID() != hugeint_t {0, 0};
+ 		bool retain_result = client_query && ServerCachingEnabled(db);
+@@ -724,10 +739,20 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
+ 			if (auto session_state = QuackSessionState::Get(*connection.duckdb_connection->context)) {
+ 				session_state->SetStatement(stream);
+ 			}
++#ifndef DUCKDB_WASM
+ 			connection.statement.thread = std::thread(DriveQuery, std::ref(connection), stream, effective_sql);
++#endif
+ 		}
+ 		AbortDetachedStatement(connection, std::move(superseded), "superseded by a new query");
+ 
++#ifdef DUCKDB_WASM
++		// A Worker has no threads, so the statement runs here, after the statement lock
++		// is released, and completes before the answer is built. The buffer is
++		// unbounded, so it cannot wait for a consumer. Streaming still works — the
++		// batches are already there when FETCH asks for them.
++		DriveQuery(connection, stream, effective_sql);
++#endif
++
+ 		if (!stream->WaitBound()) {
+ 			// planning failed before a collector existed
+ 			auto error = stream->buffer.GetError();
 diff --git a/src/quack_storage.cpp b/src/quack_storage.cpp
-index 599fac2..57f89d4 100644
+index 599fac2..5f80a9d 100644
 --- a/src/quack_storage.cpp
 +++ b/src/quack_storage.cpp
 @@ -24,6 +24,9 @@ QuackStorageExtensionInfo &QuackStorageExtensionInfo::GetState(const DatabaseIns
@@ -231,12 +337,26 @@ index 599fac2..57f89d4 100644
  
  vector<QuackStorageExtensionInfo::ServerSnapshot> QuackStorageExtensionInfo::ListServers() {
  	vector<ServerSnapshot> result;
+@@ -89,8 +93,13 @@ bool QuackStorageExtensionInfo::StopServer(ClientContext &context, const QuackUr
+ 	}
+ 	// Synchronously free the listening port
+ 	to_destroy->StopAccepting();
++#ifdef DUCKDB_WASM
++	// no threads: there is no listener to join, so destruction is already cheap
++	to_destroy.reset();
++#else
+ 	// Full destruction (httplib worker-pool join) runs off-thread
+ 	std::thread([srv = std::move(to_destroy)]() mutable { srv.reset(); }).detach();
++#endif
+ 	return true;
+ }
+ 
 diff --git a/src/quack_web.cpp b/src/quack_web.cpp
 new file mode 100644
-index 0000000..242640f
+index 0000000..4fe9c9a
 --- /dev/null
 +++ b/src/quack_web.cpp
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,118 @@
 +// A quack server with no listener.
 +//
 +// Quack's own transport is httplib, which needs to bind a port. A host that already
@@ -254,6 +374,11 @@ index 0000000..242640f
 +
 +#include <cstdlib>
 +#include <cstring>
++#include <string>
++
++//! Fill `out` with `byte_count` cryptographically random bytes, hex encoded
++//! (two characters per byte). Provided by the host, which has a CSPRNG.
++extern "C" int duckdb_web_random_hex(char *out, int byte_count);
 +
 +namespace duckdb {
 +
@@ -264,6 +389,10 @@ index 0000000..242640f
 +	unique_ptr<QuackServer> server;
 +};
 +
++//! The reason the last server creation failed. A C ABI boundary has no exception
++//! channel, so without this the host can only report that it did not work.
++std::string web_quack_last_error;
++
 +}  // namespace duckdb
 +
 +extern "C" {
@@ -272,15 +401,34 @@ index 0000000..242640f
 +//! the caller is a C ABI boundary with no exception channel.
 +void *quack_web_server_create(duckdb::DatabaseInstance *instance, const char *token) {
 +	try {
++		// The HMAC key comes from the host's CSPRNG rather than the database's
++		// encryption util: wasm has no entropy source, and mbedtls refuses to
++		// generate a key without one unless it is told to be unsafe. There is no
++		// reason to accept that here when the platform has crypto.getRandomValues.
++		std::string hmac_key(64, '\0');
++		if (duckdb_web_random_hex(hmac_key.data(), 32) != 32) {
++			duckdb::web_quack_last_error = "the host could not supply random bytes for the server key";
++			return nullptr;
++		}
 +		auto holder = new duckdb::WebQuackServer();
 +		holder->connection = duckdb::make_uniq<duckdb::Connection>(*instance);
 +		holder->server = duckdb::make_uniq<duckdb::QuackServer>(
 +		    *holder->connection->context, duckdb::QuackUri("quack:localhost:0", false),
-+		    std::string(token ? token : ""));
++		    std::string(token ? token : ""), hmac_key);
 +		return holder;
++	} catch (const std::exception &e) {
++		duckdb::web_quack_last_error = e.what();
++		return nullptr;
 +	} catch (...) {
++		duckdb::web_quack_last_error = "unknown exception while starting the quack server";
 +		return nullptr;
 +	}
++}
++
++//! Why quack_web_server_create returned null, as a NUL-terminated string owned
++//! by this translation unit.
++const char *quack_web_last_error() {
++	return duckdb::web_quack_last_error.c_str();
 +}
 +
 +//! Answer one request. The response is malloc'd and must be released with

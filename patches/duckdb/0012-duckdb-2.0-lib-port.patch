@@ -1,8 +1,49 @@
 diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
-index 8b570d5..ba54bac 100644
+index 8b570d5..9151a87 100644
 --- a/lib/CMakeLists.txt
 +++ b/lib/CMakeLists.txt
-@@ -284,6 +284,13 @@ else()
+@@ -152,16 +152,37 @@ else()
+       "${CMAKE_CXX_FLAGS} -DWEBDB_FAST_EXCEPTIONS=1 -DWEBDB_THREADS=1")
+ endif()
+ 
++# The exported-functions list. Quack's seam only exists in a build that links
++# it, so its four exports are appended to a copy rather than living in the base
++# list, where every other build would then fail on undefined symbols.
++set(DUCKDB_EXPORTED_LIST "${CMAKE_SOURCE_DIR}/../lib/base_exported_list.txt")
++if(DEFINED ENV{DUCKDB_QUACK_DIR})
++  file(STRINGS "${DUCKDB_EXPORTED_LIST}" DUCKDB_EXPORTS_LINES)
++  list(APPEND DUCKDB_EXPORTS_LINES
++       _duckdb_web_quack_server_create
++       _duckdb_web_quack_handle
++       _duckdb_web_quack_free
++       _duckdb_web_quack_server_destroy
++       _duckdb_web_quack_last_error)
++  string(JOIN "\n" DUCKDB_EXPORTS_CONTENT ${DUCKDB_EXPORTS_LINES})
++  file(WRITE "${CMAKE_BINARY_DIR}/exported_list.txt" "${DUCKDB_EXPORTS_CONTENT}\n")
++  set(DUCKDB_EXPORTED_LIST "${CMAKE_BINARY_DIR}/exported_list.txt")
++endif()
++
+ if (DUCKDB_WASM_LOADABLE_EXTENSIONS)
+   set(WASM_LINK_FLAGS "${WASM_LINK_FLAGS} -s FILESYSTEM=1 -s ENVIRONMENT='web,node,worker' -s ALLOW_TABLE_GROWTH -lembind")
+ 
+   if ("$ENV{USE_GENERATED_EXPORTED_LIST}" STREQUAL "yes")
+-    set(WASM_LINK_FLAGS "${WASM_LINK_FLAGS} -s MAIN_MODULE=2 -s EXPORTED_FUNCTIONS='@exported_list.txt'")
++    set(WASM_LINK_FLAGS "${WASM_LINK_FLAGS} -s MAIN_MODULE=2 -s EXPORTED_FUNCTIONS='@${DUCKDB_EXPORTED_LIST}'")
+   else()
+-    set(WASM_LINK_FLAGS "${WASM_LINK_FLAGS} -s MAIN_MODULE=1 -s EXPORTED_FUNCTIONS='@../../../lib/base_exported_list.txt'")
++    set(WASM_LINK_FLAGS "${WASM_LINK_FLAGS} -s MAIN_MODULE=1 -s EXPORTED_FUNCTIONS='@${DUCKDB_EXPORTED_LIST}'")
+   endif()
+ else()
+-  set(WASM_LINK_FLAGS "${WASM_LINK_FLAGS} -s FILESYSTEM=0 -s ENVIRONMENT='web,node,worker' -s EXPORTED_FUNCTIONS='@../../../lib/base_exported_list.txt'")
++  set(WASM_LINK_FLAGS "${WASM_LINK_FLAGS} -s FILESYSTEM=0 -s ENVIRONMENT='web,node,worker' -s EXPORTED_FUNCTIONS='@${DUCKDB_EXPORTED_LIST}'")
++  # JSPI: a Worker has no synchronous HTTP, so the transport suspends the wasm
++  # stack on a fetch. Only the exports named here are wrapped with
++  # WebAssembly.promising; everything else keeps its synchronous signature.
++  set(WASM_LINK_FLAGS "${WASM_LINK_FLAGS} -s JSPI -s JSPI_EXPORTS=duckdb_web_query_run_async --js-library ${CMAKE_SOURCE_DIR}/src/host_bridge.js")
+ endif()
+ 
+ # ---------------------------------------------------------------------------
+@@ -284,6 +305,13 @@ else()
    target_link_libraries(duckdb_web_json duckdb duckdb_json)
  endif()
  
