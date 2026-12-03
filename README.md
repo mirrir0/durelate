@@ -1,8 +1,9 @@
 # durelate: Relate Serverlessly
 
-Arbitrary numbers of durable [Relate](https://relatedb.ai) graphs on Cloudflare —
-Cypher in, Cypher out, one Durable Object per graph, snapshots archived in D1
-and mirrored in R2.
+Arbitrary numbers of durable graphs on Cloudflare — one Durable Object per graph,
+snapshots archived in D1 and mirrored in R2. A graph is created with one of three
+engines and speaks that engine's language: **Relate** (Cypher),
+**PGlite** (PostgreSQL 18 in the object) or **SQLite** (the object's own storage).
 
 ```sh
 # the Worker's URL: `alchemy deploy` prints it, and it is in the stack output
@@ -47,8 +48,8 @@ for another's cold start — and DuckDB would not fit at all. The engine is chos
 when a graph is created and decides which Worker hosts its object.
 
 The host is engine-agnostic: identity, credentials, caps, audit, snapshots and
-the wire are the same for every engine. An engine owns a dialect and the bytes
-it stores it in. Three ship:
+the wire are the same for every engine. An engine owns a dialect and the bytes it
+stores them in, and there are three:
 
 | engine | dialect | what it is |
 |---|---|---|
@@ -56,8 +57,10 @@ it stores it in. Three ship:
 | `pglite` | `postgres` | **PostgreSQL 18 compiled to wasm**, its filesystem in the object |
 | `sqlite` | `sqlite` | the object's own storage, exposed as a SQL source |
 
-`docs/ENGINES.md` is the contract, the capability matrix, and how each one is
-stored. The engine is chosen when the graph is created and never changes.
+[The three engines](#the-three-engines) covers how each is created, what it does
+on first open and what it stores. `docs/ENGINES.md` is the contract and the
+capability matrix behind it. The engine is chosen when the graph is created and
+never changes.
 
 ## Why it is built this way
 
@@ -117,6 +120,168 @@ entirely. An owner can mint data tokens (`dk_…`) that carry a mode
 (`read` / `read_write`), a row budget, a statement budget and an optional expiry,
 and can revoke them. A data token reaches statements and the schema; nothing
 else.
+
+## The three engines
+
+An engine is chosen at creation and decides three things that cannot be changed
+afterwards: the language the graph speaks, the shape of the bytes it stores, and
+the format of its snapshots. So "which database" is a property of the graph, not
+of the request.
+
+### Creating a graph of a given engine
+
+```sh
+# default: relate
+curl -s -X POST $BASE/graphs -H "authorization: Bearer tk_…" \
+  -H 'content-type: application/json' -d '{"name":"social"}'
+
+# or name the engine
+curl -s -X POST $BASE/graphs -H "authorization: Bearer tk_…" \
+  -H 'content-type: application/json' -d '{"name":"analytics","engine":"pglite"}'
+# { "id": "g_01M8…", "name": "analytics", "engine": "pglite", "token": "ok_…" }
+```
+
+`engine` is one of `relate`, `pglite`, `sqlite`; anything else is `400`. Four
+things happen, in this order:
+
+1. **The control plane writes the intent.** A D1 row records the graph id, the
+   tenant, the owner token's hash and the engine. The row is the only place the
+   engine is chosen from outside; graphs created before engines existed carry
+   `relate` from the column's default.
+2. **The object is claimed.** The control plane binds one `Graph` class per
+   engine family and forwards `POST /init` to the namespace that matches the
+   engine. The object stores the claim (`tokenHash`) and the engine, and refuses
+   a second claim with a different engine (`409`) — a graph cannot change
+   engines any more than it can change ids.
+3. **The engine opens lazily.** Nothing is instantiated at claim time. The first
+   request that touches the engine (`query`, `schema`, `export`, …) calls
+   `openEngine(kind, storage, id)`, which finds the factory the hosting Worker
+   registered and runs it. A Worker that does not host the requested engine says
+   so by name rather than opening the wrong one.
+4. **Every later call is serialised.** The object keeps one queue; the engine is
+   opened and used behind it, so a restore or an import cannot land between a
+   statement and its audit entry.
+
+The engine appears in `POST /graphs`, `GET /graphs`, `GET /graphs/:id`, `/info`
+and the discovery document (`durelate.engines`, with each engine's dialect), so a
+client can branch once at creation and never probe again. A statement may also
+name its `dialect`; a mismatch is a typed error rather than a statement run in
+the wrong language.
+
+### `relate` — Cypher
+
+Relate's wasm build (8.2 MB, 3.1 MB gzipped), vendored under `src/relate-wasm/`
+and patched in four places. It is the default and the most complete.
+
+**How it opens.** `openGraph(storage, id)` opens the engine's own durable store
+at `opfs://<id>` — the name is the graph id, so the store cannot drift from the
+graph. `src/opfs-shim.ts` implements the four browser calls and six synchronous
+methods that store actually uses, on top of `ctx.storage.sql`, so the stock
+bundle persists to the object unchanged: catalog, slot pool, freelist and VFS
+semantics all stay upstream-owned. The store is two tables, `relate_files` and
+`relate_chunks`, which is also what a snapshot is.
+
+**What a statement looks like.** Cypher, with **named** parameters:
+
+```sh
+curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"statement":"MATCH (p:Person {name: $n}) RETURN p.age AS age","parameters":{"n":"Ada"}}' \
+  "$BASE/graphs/$ID/query"
+```
+
+**What it can do.** Managed transactions across requests (patch 0004), an
+in-place restore, and a fold that is a real checkpoint (patch 0001) followed by
+slot reclaim — a freed slot keeps its bytes, so the catalog is read back and the
+slots it no longer names are truncated. Snapshot format `DRLI1`.
+
+### `pglite` — PostgreSQL 18
+
+PostgreSQL 18.3 compiled to wasm, running inside the Durable Object: real
+Postgres, real SQL, real transactions. The heaviest engine and the one whose
+memory ceiling shaped the host.
+
+**How it opens.** `src/engines/pglite-fs.ts` is a POSIX filesystem over
+`ctx.storage.sql` — `pglite_files` (one row per file or directory),
+`pglite_pages` (one row per 8 KiB page, so a write touches only its pages),
+`pglite_meta` and `pglite_pending`. Before Postgres starts, the object either
+replays a staged restore from `pglite_pending`, or writes the blank cluster
+shipped as `src/pglite-wasm/seed.data` one record at a time, and then starts
+PGlite with a 64 MiB heap and `shared_buffers=8MB`. `initdb` cannot run in a
+Worker (it execs `postgres -V`), so the cluster is initialised at build time.
+
+**What a statement looks like.** PostgreSQL SQL, with **positional** parameters
+(`$1` in the statement, an array in the request):
+
+```sh
+curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"statement":"SELECT name FROM person WHERE age > $1","parameters":[30]}' \
+  "$BASE/graphs/$ID/query"
+```
+
+**What it can do.** `BEGIN` … `COMMIT` across two HTTP requests, because the
+PGlite session stays open between them. What it *cannot* do is restore in place:
+`close()` does not release the wasm memory, and a second 64 MiB instance does not
+fit beside the first in a 128 MB object, so `POST /graphs/:id/import` answers
+`501` and the snapshot stays an archive. Its snapshot is `PGDATA1`; its fold is
+Postgres's own `CHECKPOINT`; its cold boot is 1–4 s (3.7 s measured on a deployed
+Worker) and warm queries are tens of milliseconds.
+
+### `sqlite` — the object's own storage
+
+No engine binary at all: the graph *is* `ctx.storage.sql`, the Durable Object's
+own SQLite, exposed as a SQL source. The cheapest engine to host and the most
+honest about what it is.
+
+**How it opens.** It does not. The constructor takes the storage handle and every
+statement runs against it directly, so there is no open step, no seed, no bundle
+and no cold boot. The graph's tables are ordinary tables in the object; the host
+reserves four prefixes so its own bookkeeping cannot be touched — `sqlite_`
+(SQLite's), `_cf_` (the platform's), `_durelate_` and `durelate_` (the audit ring
+and the host's tables).
+
+**What a statement looks like.** SQLite SQL, positional parameters:
+
+```sh
+curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"statement":"SELECT name FROM person WHERE age > ?","parameters":[30]}' \
+  "$BASE/graphs/$ID/query"
+```
+
+**What it can and cannot do.** No managed transactions: `state.storage.sql`
+refuses explicit `BEGIN`/`SAVEPOINT` and offers only a synchronous callback,
+which cannot stay open while an HTTP request returns — so `/tx` answers `501`
+rather than accepting the call and quietly making it non-atomic. Read-only
+credentials are enforced by classifying the statement with a conservative keyword
+scan outside strings and comments, because there is no read-only connection to
+open; a column literally named `delete` is therefore refused. Its snapshot is
+`SQLITE1`, a structured dump of DDL plus rows read from `sqlite_master`; there is
+nothing to fold.
+
+### Where they differ
+
+| | `relate` | `pglite` | `sqlite` |
+|---|---|---|---|
+| dialect | `cypher` | `postgres` | `sqlite` |
+| parameters | named | positional (`$1`) | positional (`?`) |
+| storage | `opfs://<id>` via the shim, in `relate_files` / `relate_chunks` | POSIX filesystem in `pglite_files` / `pglite_pages` | `ctx.storage.sql` directly |
+| snapshot | `DRLI1` | `PGDATA1` | `SQLITE1` |
+| managed transactions | yes | yes | **no** (`501`) |
+| restore in place | yes | **no** (`501`) | yes |
+| fold | checkpoint + slot reclaim | `CHECKPOINT` | nothing |
+| schema shape | `graph` (element types) | `relational` | `relational` |
+| bundle | 3.1 MB gzipped | ~7 MB compressed | none |
+| cold boot | ~200 ms | 1–4 s | instant |
+
+What does **not** differ is the host: credentials, caps, audit, the wire
+envelope, the queue, snapshot archiving to D1 + R2 and the `501`-with-a-reason
+rule are the same for all three. A snapshot carries its format tag, so it can
+only be restored into a graph of the engine that produced it.
+
+`docs/ENGINES.md` documents the contract (`src/engines/types.ts`), the
+capability declarations, and how to add a fourth. One is already built but not
+registered: `src/duckdb-wasm/` is a locally compiled DuckDB module with an
+in-thread binding, S3 signing and range reads, waiting for an engine
+implementation before it becomes a `duckdb` graph.
 
 ## The wire
 
@@ -260,7 +425,7 @@ as `declared: false` element types — addressable, with nothing guessed.
 | `POST /tenants` | operator | Create a tenant; the key is shown once. |
 | `GET /tenants` | operator | List tenants. |
 | `DELETE /tenants/:id` | operator | Delete a tenant (`?force` with graphs). |
-| `POST /graphs` | tenant | Mint a graph. `{name?, engine?: "relate" \| "sqlite" \| "pglite"}` → `{id, name, engine, token}`. |
+| `POST /graphs` | tenant | Mint a graph. `{name?, engine?: "relate" \| "pglite" \| "sqlite"}` → `{id, name, engine, token}`. |
 | `GET /graphs` | tenant | This tenant's graphs (operator: every graph). |
 | `GET /graphs/:id` | owner, data | Size, readiness, token and transaction counts. |
 | `PATCH /graphs/:id` | owner | Rename. Nothing in storage moves. |

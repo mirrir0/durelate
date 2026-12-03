@@ -2,7 +2,9 @@
 
 durelate is a host. It owns identity, credentials, caps, audit, snapshots, the
 queue, and the wire. An **engine** owns a query language and the bytes it stores
-them in. Three ship:
+them in. Three ship — how each is created and what it does on first open is in
+the README's [The three engines](../README.md#the-three-engines); this document
+is the contract behind it.
 
 | | `relate` | `pglite` | `sqlite` |
 |---|---|---|---|
