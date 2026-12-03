@@ -106,6 +106,18 @@ a runtime import**. `src/engines/index.ts` must not `export * from "./pglite.ts"
 — doing so pulls every engine's wasm into every Worker's bundle while the code
 still looks modular. Workers import the engine they host, directly.
 
+The split is also why a federation has to name the peer's engine. An object is
+given the namespaces bound to the Worker that hosts it and nothing else, so a
+DuckDB object reaching a `relate` peer needs `GRAPH_RELATE` in *its* Worker's
+env — which is the one place an engine Worker is given bindings to the others.
+Two ways to get that wrong, both of which fail only when deployed:
+
+* passing a plain `{ className, scriptName }` object instead of
+  `Cloudflare.DurableObject(...)` emits a **JSON binding**, so the object finds a
+  literal where it expected a namespace and `idFromName` is not a function;
+* naming the engine at the peer but not binding its namespace leaves the object
+  with `env.GRAPH` — its own script — and a link that reaches the wrong store.
+
 ## Adding an engine
 
 1. Implement `GraphEngine` in `src/engines/<kind>.ts`, with a `descriptor`.

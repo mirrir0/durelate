@@ -46,7 +46,7 @@ const engineWorker = (
   name: string,
   main: string,
   rules: Array<{ type: "CompiledWasm" | "Data" | "Text"; globs: string[] }>,
-  peers: Record<string, { className: string; scriptName: unknown }> = {},
+  peers: Record<string, unknown> = {},
 ) =>
   Cloudflare.Worker(name, {
     main,
@@ -101,10 +101,23 @@ export default Alchemy.Stack(
         { type: "CompiledWasm", globs: [`${process.cwd()}/src/**/*.wasm`] },
         { type: "Data", globs: [`${process.cwd()}/src/**/*.data`] },
       ],
+      // `Cloudflare.DurableObject`, not a literal: a plain object in `env` is
+      // emitted as a JSON binding, and the object then finds `{className,
+      // scriptName}` where it expected a namespace — `idFromName` missing, on
+      // the deployed Worker only.
       {
-        GRAPH_RELATE: { className: "Graph", scriptName: relate.workerName },
-        GRAPH_PGLITE: { className: "Graph", scriptName: pglite.workerName },
-        GRAPH_SQLITE: { className: "Graph", scriptName: sqlite.workerName },
+        GRAPH_RELATE: Cloudflare.DurableObject("GraphRelate", {
+          className: "Graph",
+          scriptName: relate.workerName,
+        }),
+        GRAPH_PGLITE: Cloudflare.DurableObject("GraphPglite", {
+          className: "Graph",
+          scriptName: pglite.workerName,
+        }),
+        GRAPH_SQLITE: Cloudflare.DurableObject("GraphSqlite", {
+          className: "Graph",
+          scriptName: sqlite.workerName,
+        }),
       },
     );
 
