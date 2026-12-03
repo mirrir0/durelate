@@ -21,6 +21,9 @@ export default defineConfig({
   },
   test: {
     include: ["test/workerd/**/*.test.ts"],
+    // DuckDB's 26 MB module takes the bundler about five minutes per run, so it
+    // gets its own command rather than taxing every other test.
+    exclude: ["test/workerd/duckdb.test.ts"],
     testTimeout: 60_000,
   },
 });
