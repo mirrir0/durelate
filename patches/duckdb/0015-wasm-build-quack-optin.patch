@@ -1,0 +1,19 @@
+diff --git a/scripts/wasm_build_lib.sh b/scripts/wasm_build_lib.sh
+index d373871..7951d5c 100755
+--- a/scripts/wasm_build_lib.sh
++++ b/scripts/wasm_build_lib.sh
+@@ -28,10 +28,12 @@ for name in httpfs aws quack; do
+   LOCAL_SOURCES+=("$(cd "$source" && pwd)")
+ done
+ 
+-if [ -n "${DUCKDB_AWS_DIRECTORY:-}" ] || [ -n "${DUCKDB_QUACK_DIRECTORY:-}" ]; then
++# durelate: quack is built client-only here, and its OpenSSL dependency belonged
++# to the server half — so it no longer needs vcpkg. AWS still does.
++if [ -n "${DUCKDB_AWS_DIRECTORY:-}" ]; then
+   VCPKG_TOOLCHAIN_PATH=${VCPKG_TOOLCHAIN_PATH:-${HOME}/vcpkg/scripts/buildsystems/vcpkg.cmake}
+   if [ ! -f "${VCPKG_TOOLCHAIN_PATH}" ]; then
+-    echo "AWS or Quack dependencies require VCPKG_TOOLCHAIN_PATH pointing to vcpkg/scripts/buildsystems/vcpkg.cmake." >&2
++    echo "AWS dependencies require VCPKG_TOOLCHAIN_PATH pointing to vcpkg/scripts/buildsystems/vcpkg.cmake." >&2
+     exit 1
+   fi
+   VCPKG_TOOLCHAIN_PATH="$(cd "$(dirname "${VCPKG_TOOLCHAIN_PATH}")" && pwd)/$(basename "${VCPKG_TOOLCHAIN_PATH}")"

@@ -10,13 +10,38 @@ pins — and duckdb-wasm `main` @ `8963e7a`, which is what durelate builds from.
 
 | | |
 |---|---|
-| DuckDB | 2.0.1 LTS, shipped, 92 workerd tests green |
-| quack, client half | compiles and links into the 26 MB module |
-| quack, loading | **traps** (`RuntimeError: unreachable`) during database open |
-| quack, server half | not buildable in a Worker: it listens on a socket |
+| DuckDB | 2.0.1 LTS, shipped |
+| quack, client half | compiles, links, **loads** — `loaded = true`, `quack_*` functions present |
+| quack, server half | builds without its listener; constructor needs an encryption util |
+| quack, transport | **blocked, then unblocked**: see below |
 
 The default build has no quack in it. The patches and the reasoning are in
 `patches/quack/`.
+
+## What was proven, and what it cost to find out
+
+**Layer 1 is done.** Quack loads. Three separate things were wrong, and only one
+of them was the guess:
+
+1. `quack_duckdb_cpp_init` was a *stub* in the glue — the extension compiled but
+   was never linked, because `STATICALLY_LINK_EXTENSIONS=core_functions`
+   overrides the config-derived list. The trap was
+   `abort("missing function")`, not a thrown exception, which is why catching it
+   never helped.
+2. `libquack_extension.a` was still absent from the final link. An extension
+   archive only joins the link because something names it, and the describe
+   function that registers the extension lives in that archive.
+3. The describe function was never *called*. DuckDB 2.0 registers statically
+   linked extensions through a generated `duckdb_extension_<name>_describe`, and
+   `webdb.cc` only registered core_functions, nanoarrow and httplib by hand.
+
+**Layer 2's server half builds.** `QuackServer` is instantiable without its
+listener: `HandleMessage` is the whole protocol, and a request in / response out
+seam now exists in the module (`duckdb_web_quack_*`). One gap remains: the
+constructor calls `QuackRandomToken`, which asks for an encryption util and gets
+null in a build without mbedtls.
+
+**The transport is the real blocker, and it is now solved in principle.**
 
 ## Why it is worth the work
 
@@ -200,19 +225,69 @@ and its chunk encoding, and would break when either changes. Reusing
 so a long remote fetch blocks that object — the same hazard as a federated read,
 and the same mitigation (a timeout).
 
-## 2.2 Fallback: the protocol in TypeScript
+## 2.2 The transport, which is the actual blocker
 
-Only if 2.1 turns out to be impossible — for instance if `QuackServer` needs
-something the excluded TUs provided.
+A client that cannot send is not a client. duckdb-wasm implements DuckDB's
+`HTTPUtil` with **synchronous** `XMLHttpRequest`:
 
-Then the Worker implements `/quack`: decode the message header and type, execute
-against the target object, re-encode. The schema for the messages is in the
-source (`src/include/quack_message.json`), which is a genuine help.
+```js
+xhr.open(UTF8ToString($3), url, false);   // false = synchronous
+if (typeof XMLHttpRequest === "undefined") return 0;
+```
 
-**Cost:** high, and version-coupled. **Odds:** fair. Treat as a fallback, not a
-plan.
+A Worker has no `XMLHttpRequest`. It has `fetch`, which is async, and nothing to
+block on — no threads, no `Atomics.wait`. So the client returns 0 and DuckDB
+reports `Failed to send message`, which reads like a network fault and is
+actually a missing capability. `test/workerd/jspi.test.ts` asserts both halves of
+that: `XMLHttpRequest` is undefined and `fetch` is a function.
 
-## 2.3 What not to do
+### JSPI is the way around it
+
+JSPI (JavaScript Promise Integration) lets wasm suspend on a JS function that
+returns a promise, and resume when it settles. From C++ the call is still
+synchronous. There is no Asyncify instrumentation and no size penalty.
+
+It works here, and that was measured rather than assumed:
+
+```
+Suspending: function   promising: function
+result: 41   awaited: true          // sync wasm suspended on a macrotask
+n: true      head: "<"              // a real fetch to github, bytes back in wasm memory
+```
+
+So quack's client can run unmodified. The three things left are mechanical:
+
+1. **Patch `http_wasm.cc`** so its client calls an imported JS function instead
+   of `EM_ASM` sync XHR, guarded so a browser keeps the XHR path. The import
+   signature is the one that already exists conceptually: URL, method, headers,
+   body in, response bytes and status out.
+2. **Wrap it at instantiation**: `new WebAssembly.Suspending(asyncFetch)` for the
+   import, `WebAssembly.promising(...)` for every export that can reach HTTP.
+   Emscripten's `-sJSPI` may do this for us; if its glue does not fit, the
+   instantiation in `duckdb-base.js` is already patched by this project.
+3. **Make those exports async in `bindings.ts`.** This is the part that ripples:
+   `duckdb_web_query_run` becomes a promise, so `db.query()` does too, and every
+   call site in the duckdb engine and the tests has to await.
+
+### What async statements cost
+
+- **A suspended object holds its queue.** A DO that awaits a peer cannot answer
+  anyone else until it resumes. That is the same hazard as a federated read, and
+  the same mitigation: a timeout.
+- **A suspended query is not a lock.** While one query is suspended the object
+  can accept another, and DuckDB is single-threaded C++. The DO needs its own
+  queue so two statements never interleave on one database.
+- **Cancellation gets harder.** A suspended statement is not running, so a
+  deadline cannot interrupt it; it can only be abandoned when it resumes.
+
+## 2.3 Reimplementing the protocol in TypeScript
+
+Not needed now that the transport has a path, and worse than 2.1 for a reason
+worth recording: the payload is DuckDB's binary serializer, and `DataChunkWrapper`
+means data chunks are serialized too. A TypeScript server would own that format
+and break when it moves.
+
+## 2.4 What not to do
 
 Patch quack's server to use `HTTPUtil` instead of httplib. `HTTPUtil` is a
 *client* abstraction. There is no listener in it, and no listening primitive
@@ -220,24 +295,22 @@ anywhere in a Worker. This looks like the symmetric fix and is a dead end.
 
 # Checkpoints
 
-Each is a stop-and-look, not a milestone to rush.
-
-- **C1 — it loads.** `duckdb_extensions()` says `quack`, `loaded = true`; the
-  `quack_*` functions exist. No server needed.
-- **C2 — the client reaches the wire.** `ATTACH 'quack:…'` against a stub that
-  answers 200 with an empty body fails with a *protocol* error rather than a load
-  or transport error. This proves the client's HTTP path works in a Worker, and
-  it is the cheapest possible test of the whole idea.
-- **C3 — one object serves another.** `SELECT` across an attached peer, read
-  only.
-- **C4 — a write through the remote catalog.** `INSERT INTO remote.t` lands on
-  the peer. This is the capability our federation cannot provide, so it is the
-  real finish line.
-- **C5 — a transaction across two objects.** `BEGIN` on the client, writes to the
-  remote, `COMMIT`, and a `ROLLBACK` that leaves the remote untouched.
-
-If C2 fails, stop: the client's transport does not work here and no amount of
-server work helps.
+- **C1 — it loads. Done.** `duckdb_extensions()` says `quack`, `loaded = true`,
+  and the `quack_*` functions exist. Three link-level faults had to be fixed;
+  none of them was the one the plan predicted.
+- **C2 — the client reaches the wire. Done, and it failed.** The client parsed
+  the URI, wanted a token, and then could not send: no `XMLHttpRequest` in a
+  Worker. The checkpoint did its job — it found the real blocker before any
+  server was written.
+- **C2b — the transport exists. Done.** JSPI suspends synchronous wasm on an
+  async `fetch`, proven in `test/workerd/jspi.test.ts` with a real network call.
+- **C3 — a server answers without a listener.** The seam exists and builds.
+  Blocked on an encryption util for `QuackRandomToken`; mbedtls is the fix.
+- **C4 — one object attaches another.** Needs C2b's three patches plus C3.
+- **C5 — a write through the remote catalog.** The finish line, and the reason
+  any of this is worth doing.
+- **C6 — a transaction across two objects.** `BEGIN`, write remote, `COMMIT`,
+  and a `ROLLBACK` that leaves the peer untouched.
 
 # Risks
 
@@ -275,5 +348,18 @@ Current patch inventory:
 | patch | what it does | state |
 |---|---|---|
 | `patches/quack/0001-extension-config.patch` | adds quack to the static extension config, env-guarded | works |
-| `patches/quack/0002-client-only.patch` | drops the server TUs, guards the TLS client, relaxes the `httpfs` check | works; drops too much for Layer 2 |
-| `patches/duckdb/0012-duckdb-2.0-lib-port.patch` | the 2.0 `lib/` port plus quack registration | works |
+| `patches/quack/0002-client-only-and-server-seam.patch` | drops the listener and TLS TUs, guards the pinned-TLS client, relaxes the `httpfs` check, makes `HandleMessage` public, adds `quack_web.cpp` | works |
+| `patches/duckdb/0012-duckdb-2.0-lib-port.patch` | the 2.0 `lib/` port, including the quack compile flag | works |
+| `patches/duckdb/0014-quack-server-seam.patch` | static-link list, archive in the link interface, describe registration, the `duckdb_web_quack_*` exports | works |
+| `patches/duckdb/0015-wasm-build-quack-optin.patch` | quack no longer requires vcpkg, since OpenSSL was only for the listener | works |
+
+Building with quack:
+
+```bash
+DUCKDB_QUACK_DIR=$HOME/src/duckdb-quack \
+  OVERRIDE_GIT_DESCRIBE=v2.0.1 bash scripts/duckdb-build.sh
+```
+
+The resulting module is not shipped: it loads quack, but the client cannot send
+until the JSPI work above lands, and a module carrying an extension it cannot use
+is a module that is 1 MB larger for nothing.

@@ -1,0 +1,98 @@
+diff --git a/lib/base_exported_list.txt b/lib/base_exported_list.txt
+index 39f6f53..de45b5e 100644
+--- a/lib/base_exported_list.txt
++++ b/lib/base_exported_list.txt
+@@ -50,3 +50,7 @@ _duckdb_web_reset
+ _duckdb_web_tokenize
+ _duckdb_web_tokenize_buffer
+ _duckdb_web_udf_scalar_create
++_duckdb_web_quack_server_create
++_duckdb_web_quack_handle
++_duckdb_web_quack_free
++_duckdb_web_quack_server_destroy
+diff --git a/lib/cmake/duckdb.cmake b/lib/cmake/duckdb.cmake
+index 594975b..5ac76c8 100644
+--- a/lib/cmake/duckdb.cmake
++++ b/lib/cmake/duckdb.cmake
+@@ -19,6 +19,15 @@ set(DUCKDB_EXTENSIONS "json;core_functions")
+ # Escape semicolons in DUCKDB_EXTENSIONS before passing to ExternalProject_Add
+ string(REPLACE ";" "$<SEMICOLON>" DUCKDB_EXTENSIONS_PACKED "${DUCKDB_EXTENSIONS}")
+ 
++# What the generated static loader knows about. Anything not in this list is
++# compiled but never linked, and never called — which is a trap at runtime, not
++# a link error, because the entry point is only referenced through a stub.
++set(DUCKDB_STATICALLY_LINKED "core_functions")
++if(DEFINED ENV{DUCKDB_QUACK_DIR})
++  list(APPEND DUCKDB_STATICALLY_LINKED quack)
++endif()
++string(REPLACE ";" "$<SEMICOLON>" DUCKDB_STATICALLY_LINKED_PACKED "${DUCKDB_STATICALLY_LINKED}")
++
+ # Version DuckDB reports and uses as extension folder, e.g. v2.0.0-alpha44357 (empty: derived by DuckDB)
+ if(NOT DUCKDB_EXPLICIT_VERSION AND DEFINED ENV{OVERRIDE_GIT_DESCRIBE})
+   set(DUCKDB_EXPLICIT_VERSION "$ENV{OVERRIDE_GIT_DESCRIBE}")
+@@ -59,7 +68,7 @@ ExternalProject_Add(
+              -DENABLE_JEMALLOC=OFF
+              -DBUILD_SHELL=FALSE
+              -DBUILD_UNITTESTS=FALSE
+-             -DSTATICALLY_LINK_EXTENSIONS=core_functions
++             -DSTATICALLY_LINK_EXTENSIONS=${DUCKDB_STATICALLY_LINKED_PACKED}
+              -DDUCKDB_CAPABILITIES=none
+              -DENABLE_BUILTIN_HTTPLIB=OFF
+              -DDUCKDB_EXPLICIT_VERSION=${DUCKDB_EXPLICIT_VERSION}
+@@ -108,6 +117,13 @@ target_link_libraries(
+   INTERFACE ${install_dir}/lib/libcore_functions_extension.a
+   INTERFACE dl)
+ 
++# An extension archive is only in the link because something names it, and the
++# describe function that registers it lives in that archive. Missing it is not a
++# link error: the entry point is referenced through a stub that aborts.
++if(DEFINED ENV{DUCKDB_QUACK_DIR})
++  target_link_libraries(duckdb INTERFACE ${install_dir}/lib/libquack_extension.a)
++endif()
++
+ target_include_directories(
+   duckdb
+   INTERFACE ${DUCKDB_INCLUDE_DIR}
+diff --git a/lib/src/webdb_api.cc b/lib/src/webdb_api.cc
+index b46336a..5b317f0 100644
+--- a/lib/src/webdb_api.cc
++++ b/lib/src/webdb_api.cc
+@@ -8,6 +8,8 @@
+ #include "duckdb/web/query_thread.h"
+ #include "duckdb/web/status.h"
+ #include "duckdb/web/utils/wasm_response.h"
++#include <emscripten.h>
++
+ #include "duckdb/web/webdb.h"
+ 
+ using namespace duckdb::web;
+@@ -283,6 +285,29 @@ void duckdb_web_get_tablenames_buffer(WASMResponse* packed, ConnectionHdl connHd
+     auto r = query_thread::Run([&] { return c->GetTableNames(query); });
+     WASMResponseBuffer::Get().Store(*packed, std::move(r));
+ }
++#if defined(DUCKDB_QUACK_EXTENSION)
++// Quack's transport-free server. The bytes are opaque here: this build only carries
++// them, the protocol lives in the extension.
++extern "C" void* quack_web_server_create(duckdb::DatabaseInstance* instance, const char* token);
++extern "C" uint8_t* quack_web_handle(void* handle, const uint8_t* request, size_t request_length,
++                                     const char* peer, size_t* response_length);
++extern "C" void quack_web_free(void* buffer);
++extern "C" void quack_web_server_destroy(void* handle);
++
++/// Create a quack server for the database this connection belongs to
++EMSCRIPTEN_KEEPALIVE void* duckdb_web_quack_server_create(ConnectionHdl connHdl, const char* token) {
++    auto c = reinterpret_cast<WebDB::Connection*>(connHdl);
++    return quack_web_server_create(c->connection().context->db.get(), token);
++}
++/// Answer one quack request, returning malloc'd bytes the caller must release
++EMSCRIPTEN_KEEPALIVE uint8_t* duckdb_web_quack_handle(void* server, const uint8_t* request, size_t request_length, const char* peer,
++                                 size_t* response_length) {
++    return quack_web_handle(server, request, request_length, peer, response_length);
++}
++EMSCRIPTEN_KEEPALIVE void duckdb_web_quack_free(void* buffer) { quack_web_free(buffer); }
++EMSCRIPTEN_KEEPALIVE void duckdb_web_quack_server_destroy(void* server) { quack_web_server_destroy(server); }
++#endif
++
+ /// Insert arrow from an ipc stream
+ void duckdb_web_insert_arrow_from_ipc_stream(WASMResponse* packed, ConnectionHdl connHdl, const uint8_t* buffer,
+                                              size_t buffer_length, const char* options) {
