@@ -523,6 +523,7 @@ var DuckDB = (() => {
             Module["_duckdb_web_quack_handle"] = wasmExports["duckdb_web_quack_handle"];
             Module["_duckdb_web_quack_free"] = wasmExports["duckdb_web_quack_free"];
             Module["_duckdb_web_quack_server_destroy"] = wasmExports["duckdb_web_quack_server_destroy"];
+            Module["_duckdb_web_quack_last_error"] = wasmExports["duckdb_web_quack_last_error"];
             Module["_duckdb_web_insert_arrow_from_ipc_stream"] = wasmExports["duckdb_web_insert_arrow_from_ipc_stream"];
             Module["_duckdb_web_insert_csv_from_path"] = wasmExports["duckdb_web_insert_csv_from_path"];
             Module["_duckdb_web_insert_json_from_path"] = wasmExports["duckdb_web_insert_json_from_path"];
@@ -874,6 +875,17 @@ var DuckDB = (() => {
                     if (typeof WebAssembly !== "undefined" && e instanceof WebAssembly.Exception) throw e;
                     Module.ccall("duckdb_web_fail_with", null, ["string"], [String(e && e.message || e)])
                 }
+            },
+            duckdb_web_random_hex: function(outAt, byteCount) {
+                const bytes = new Uint8Array(byteCount);
+                crypto.getRandomValues(bytes);
+                const hex = "0123456789abcdef";
+                const heap = new Uint8Array(wasmMemory.buffer);
+                for (let i = 0; i < byteCount; i++) {
+                    heap[outAt + i * 2 >>> 0] = hex.charCodeAt(bytes[i] >> 4);
+                    heap[outAt + i * 2 + 1 >>> 0] = hex.charCodeAt(bytes[i] & 15)
+                }
+                return byteCount
             },
             duckdb_web_test_platform_feature: function(feature) {
                 try {
