@@ -15,6 +15,7 @@ has only a getter`) — the module namespace is not writable.
 | emscripten | `6.0.13` (upstream CI pins `6.0.9`) |
 | mode | `relsize` / `mvp` — `-Oz`, single-threaded, JS exceptions, `FILESYSTEM=0` |
 | size | 26.5 MB raw, 6.28 MB gzipped (npm's `duckdb-mvp.wasm` is 41.3 MB / 9.26 MB) |
+| extensions | `json`, `parquet`, `autocomplete`, `core_functions` |
 | seed | `seed.data` — a blank database written by DuckDB 1.4.1 (storage v0.10.2), 12 KB |
 
 `seed.data` exists because DuckDB's wasm build cannot create a file: it has no
@@ -84,41 +85,49 @@ The cost is the page cache and readahead DuckDB would otherwise keep in wasm.
 The numbers above say it is not a problem at this scale; it is worth measuring
 again against a few hundred megabytes, where page-cache reuse matters more.
 
-## ATTACH
+## Remote files (httpfs, adapted)
 
-What works: `ATTACH ':memory:'`, and `ATTACH '<path>'` for a database whose bytes
-the host has registered — read-only or read-write, with cross-database joins
-(`SELECT ... FROM a.t, b.u`). That is the only useful form here, and it is the
-one a host wants: **the host owns egress, DuckDB owns bytes**. A control plane
-that fetches another graph's snapshot from object storage can hand it over and a
-query can join across both, with no network in the database at all.
+`LOAD httpfs` is not available here and the extension cannot be ported cheaply:
+the out-of-tree httpfs needs OpenSSL (`src/crypto.cpp` is AES-GCM and RNG for S3
+secrets), and its HTTP client is emscripten glue around **synchronous
+`XMLHttpRequest`** — which workerd does not have, and which a Durable Object
+cannot emulate because its `fetch` is asynchronous.
 
-What does not work, and why it is not a configuration problem:
+What that extension provides, though, is a *filesystem for remote paths*, and
+this host already has one: `WebFileSystem` speaks `http://`, `https://` and
+`s3://` through the runtime. The only thing standing in the way was
+`VirtualFileSystem::FindFileSystem`, which sees an `https://` path, finds no
+subsystem for it and demands the httpfs extension before it ever asks the
+default filesystem. Two small patches fix that:
 
-| statement | failure |
-|---|---|
-| `ATTACH 'https://…'` | `requires the extension httpfs to be loaded` |
-| `read_parquet('https://…')` | same |
-| `INSTALL httpfs` | downloads `wasm_mvp/httpfs.duckdb_extension` and fails: dynamic loading is off |
-| `ATTACH 'postgres://…'` | `database does not exist` — no scanner extension |
+- `0009-web-fs-handles-remote-paths.patch` — ask the default filesystem whether
+  it can handle the path *before* demanding an extension.
+- `0010-web-fs-can-handle-remote.patch` — `WebFileSystem::CanHandleFile` answers
+  yes for the schemes the host serves, and `BufferedFileSystem` forwards the
+  question inward.
 
-Three independent reasons, each fatal on its own:
+The transport is then inverted, because it has to be: the **host** fetches and
+DuckDB reads bytes.
 
-1. **No transport.** This build's HTTP client (`lib/src/http_wasm.cc`) drives
-   `XMLHttpRequest`, which does not exist in workerd. Workers have `fetch` and
-   `connect()`, but those are host APIs — wasm cannot call them, and the
-   extension expects POSIX sockets.
-2. **No scanner extensions.** The build carries `json` and `autocomplete` only.
-   `postgres_scanner`, `sqlite_scanner`, `mysql_scanner`, `iceberg` and
-   `ducklake` are not compiled in.
-3. **No dynamic loading.** `DUCKDB_WASM_LOADABLE_EXTENSIONS` is off, and turning
-   it on means `FILESYSTEM=1` plus `MAIN_MODULE`, i.e. an emscripten filesystem
-   and a different linking model — a different build, not a flag.
+```ts
+await db.prefetch("https://example.com/data.csv");     // the Durable Object fetches
+db.query("SELECT count(*) FROM read_csv('https://example.com/data.csv')");
+```
 
-Writing to an attached database aborts the module (`Aborted()` with no message),
-so attached databases are read-only in practice even when attached read-write.
-That is arguably the right answer for this host: one Durable Object is the single
-writer for its graph, and a second writable attachment would be a second writer.
+`prefetch` is `fetch` + a size cap, and the bytes land in the same map the
+filesystem serves from. A remote file is handed to DuckDB as a buffer, so it
+takes ownership and seeks at will — parquet reads are not one JS crossing per
+read. A path that was never prefetched fails with `has not been fetched by the
+host` rather than silently reading an empty file.
+
+That inversion is the point, not a workaround: the Durable Object decides what
+it is allowed to reach, which is where an ACL belongs, and the database has no
+network access at all.
+
+Supported: `http://`, `https://`, and the `s3://` family *as plain HTTP URLs*.
+Not supported: S3 request signing and secrets (that is what needs OpenSSL), and
+`ATTACH` of a remote *database* is the same mechanism but only as far as the
+host fetched it.
 
 ## Debugging notes
 

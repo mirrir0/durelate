@@ -46,6 +46,13 @@ const OPENED_FILE_BYTES = 3 * 8;
 const STATUS_SUCCESS = 0;
 const STATUS_RETRY = 256;
 
+/** Schemes this host serves from bytes it fetched. */
+const REMOTE_SCHEMES = /^(https?|s3|s3a|s3n|gcs|gs|r2):\/\//;
+
+function isRemote(path: string): boolean {
+  return REMOTE_SCHEMES.test(path);
+}
+
 /** `FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS`. */
 const FILE_FLAG_NULL_IF_NOT_EXISTS = 1 << 7;
 
@@ -215,6 +222,12 @@ class Files {
       return 0;
     }
     let image = this.images.get(path);
+    if (!image && isRemote(path)) {
+      // A remote file that was not prefetched: answer "no such file" so DuckDB
+      // reports it instead of inventing an empty one.
+      failWith(mod, `duckdb: ${path} has not been fetched by the host`);
+      return 0;
+    }
     if (!image) {
       // The existence probe answers "no such file" only when there is none:
       // DuckDB asks this before deciding to create a database, and a lie in the
@@ -230,15 +243,29 @@ class Files {
       image = path === this.primary ? cloneSeed() : new Uint8Array(0);
       this.images.set(path, image);
     }
+    // A remote file is handed over as a buffer: DuckDB takes ownership and does
+    // its own reads (parquet seeks all over the file), so no per-read crossing.
+    // Local files stay on the host side, where `snapshot` can read them back.
+    let buffer = 0;
+    if (isRemote(path)) {
+      buffer = mod._malloc(Math.max(image.byteLength, 1));
+      if (!buffer) {
+        failWith(mod, "duckdb: out of memory handing over a remote file");
+        return 0;
+      }
+      mod.HEAPU8.set(image, buffer);
+    }
+
     const opened = mod._malloc(OPENED_FILE_BYTES);
     if (!opened) {
+      if (buffer) mod._free(buffer);
       failWith(mod, "duckdb: out of memory opening a database file");
       return 0;
     }
     // `OpenedFile { double file_size; double file_buffer; double file_last_modification; }`
     const view = new DataView(mod.HEAPU8.buffer, opened, OPENED_FILE_BYTES);
     view.setFloat64(0, image.byteLength, true);
-    view.setFloat64(8, 0, true);
+    view.setFloat64(8, buffer, true);
     view.setFloat64(16, 0, true);
     return opened;
   }
@@ -420,6 +447,32 @@ export class DuckDB {
     this.#mod.ccall("duckdb_web_flush_files", null, [], []);
   }
 
+  /**
+   * Fetch a remote file into the host, so SQL can read it by URL.
+   *
+   * DuckDB's filesystem calls are synchronous and a Durable Object's `fetch` is
+   * not, so the host fetches first and DuckDB then reads the bytes as a file.
+   * That inversion is the whole adaptation: the database never touches the
+   * network, and the host decides what it is allowed to touch.
+   */
+  async prefetch(url: string, options: { maxBytes?: number; fetch?: typeof fetch } = {}): Promise<number> {
+    const limit = options.maxBytes ?? 64 * 1024 * 1024;
+    const doFetch = options.fetch ?? fetch;
+    const response = await doFetch(url);
+    if (!response.ok) throw new DuckDBError(`duckdb: ${url} answered ${response.status}`);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > limit) {
+      throw new DuckDBError(`duckdb: ${url} is ${bytes.byteLength} bytes, over the ${limit} byte limit`);
+    }
+    this.#files.images.set(url, bytes);
+    return bytes.byteLength;
+  }
+
+  /** The remote URLs a statement mentions, so they can be fetched before it runs. */
+  static urlsIn(sql: string): string[] {
+    return [...sql.matchAll(/['"](https?:\/\/[^'"\s]+)['"]/g)].map((match) => match[1]!);
+  }
+
   /** Forget a database file, so the next open starts from nothing. */
   forget(path: string): void {
     this.#files.forget(path);
@@ -488,8 +541,19 @@ function installRuntime(mod: DuckDBWasmModule, files: Files): void {
     checkFile: (_mod: unknown, ptr: number, len: number) =>
       files.images.has(new TextDecoder().decode(mod.HEAPU8.subarray(ptr, ptr + len))),
     listDirectoryEntries: () => false,
+    // DuckDB globs a path before reading it, even an exact one. Every file this
+    // host holds is a flat name, so the answer is "the ones that match", and the
+    // C++ collects them through `duckdb_web_fs_glob_add_path`.
+    glob: (_mod: unknown, ptr: number, len: number) => {
+      const pattern = new TextDecoder().decode(mod.HEAPU8.subarray(ptr, ptr + len));
+      for (const name of files.images.keys()) {
+        if (name === pattern || (pattern.includes("*") && name.startsWith(pattern.split("*")[0]!))) {
+          mod.ccall("duckdb_web_fs_glob_add_path", null, ["string"], [name]);
+        }
+      }
+      return 0;
+    },
     callScalarUDF: unsupported("a scalar UDF"),
-    glob: unsupported("a glob"),
     moveFile: unsupported("moving a file"),
     removeFile: (_mod: unknown, ptr: number, len: number) => {
       files.forget(new TextDecoder().decode(mod.HEAPU8.subarray(ptr, ptr + len)));

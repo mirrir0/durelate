@@ -10,6 +10,19 @@ import { describe, expect, it } from "vitest";
 import { tableFromIPC } from "apache-arrow";
 import { DuckDB, DuckDBError } from "../../src/duckdb-wasm/bindings.ts";
 
+// The remote test needs the network; when it is not there, skip rather than fail
+// a suite for a reason that has nothing to do with the code.
+const REMOTE_CSV =
+  "https://raw.githubusercontent.com/plotly/datasets/master/2011_february_us_airport_traffic.csv";
+const online = await (async () => {
+  try {
+    const response = await fetch(REMOTE_CSV, { method: "HEAD" });
+    return response.ok;
+  } catch {
+    return false;
+  }
+})();
+
 const decode = (ipc: Uint8Array): { names: string[]; rows: unknown[][] } => {
   if (ipc.byteLength === 0) return { names: [], rows: [] };
   const table = tableFromIPC(ipc);
@@ -110,6 +123,27 @@ describe("duckdb wasm", () => {
       ["ada", "mars"],
       ["ada", "venus"],
     ]);
+    db.close();
+  });
+
+  it.skipIf(!online)("reads a remote file the host fetched", { timeout: 180_000 }, async () => {
+    // DuckDB's filesystem calls are synchronous and a Durable Object's `fetch`
+    // is not. The host fetches, DuckDB reads the bytes as a file, and the
+    // database never touches the network — which is also where an ACL goes.
+    const db = await DuckDB.create();
+    db.open("graph.duckdb");
+
+    expect(await db.prefetch(REMOTE_CSV)).toBeGreaterThan(1000);
+
+    const { names, rows } = decode(db.query(`SELECT count(*) AS n FROM read_csv('${REMOTE_CSV}')`));
+    expect(names).toEqual(["n"]);
+    // `count(*)` is a BIGINT, and the module is built with 64-bit Arrow output.
+    expect(rows).toEqual([[221n]]);
+
+    // Without a prefetch the host has nothing to serve, and says so.
+    expect(() => db.query("SELECT * FROM read_csv('https://example.invalid/x.csv')")).toThrow(
+      /has not been fetched|HTTP|Could not/i,
+    );
     db.close();
   });
 

@@ -1,0 +1,156 @@
+diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
+index 636486e..d0c1a57 100644
+--- a/lib/CMakeLists.txt
++++ b/lib/CMakeLists.txt
+@@ -296,7 +296,7 @@ if(EMSCRIPTEN)
+       -s MAXIMUM_MEMORY=4GB \
+       -s MODULARIZE=1 \
+       -s EXPORT_NAME='DuckDB' \
+-      -s EXPORTED_RUNTIME_METHODS='[\"ccall\", \"stackSave\", \"stackAlloc\", \"stackRestore\", \"createDyncallWrapper\", \"getTempRet0\", \"setTempRet0\"]' \
++      -s EXPORTED_RUNTIME_METHODS='[\"ccall\", \"stackSave\", \"stackAlloc\", \"stackRestore\", \"getTempRet0\", \"setTempRet0\", \"HEAPU8\"]' \
+       --js-library=${CMAKE_SOURCE_DIR}/js-stubs.js")
+ 
+ endif()
+diff --git a/lib/cmake/duckdb.cmake b/lib/cmake/duckdb.cmake
+index d6e18a4..0696e93 100644
+--- a/lib/cmake/duckdb.cmake
++++ b/lib/cmake/duckdb.cmake
+@@ -15,7 +15,9 @@ endif()
+ set(DUCKDB_CXX_FLAGS "${DUCKDB_CXX_FLAGS} -Wno-unqualified-std-cast-call -DDUCKDB_DEBUG_NO_SAFETY -DDUCKDB_FROM_DUCKDB_WASM")
+ message("DUCKDB_CXX_FLAGS=${DUCKDB_CXX_FLAGS}")
+ 
+-set(DUCKDB_EXTENSIONS "json;core_functions")
++# durelate: parquet as well, so `read_parquet` and `COPY ... (FORMAT parquet)`
++# work over the remote files the host serves.
++set(DUCKDB_EXTENSIONS "json;core_functions;parquet")
+ # Escape semicolons in DUCKDB_EXTENSIONS before passing to ExternalProject_Add
+ string(REPLACE ";" "$<SEMICOLON>" DUCKDB_EXTENSIONS_PACKED "${DUCKDB_EXTENSIONS}")
+ 
+diff --git a/lib/include/duckdb/web/environment.h b/lib/include/duckdb/web/environment.h
+index 92093b4..7b7a899 100644
+--- a/lib/include/duckdb/web/environment.h
++++ b/lib/include/duckdb/web/environment.h
+@@ -6,7 +6,7 @@ namespace web {
+ 
+ enum class Environment { WEB, NATIVE };
+ 
+-#if EMSCRIPTEN
++#if __EMSCRIPTEN__
+ constexpr auto ENVIRONMENT = Environment::WEB;
+ #else
+ constexpr auto ENVIRONMENT = Environment::NATIVE;
+diff --git a/lib/include/duckdb/web/io/buffered_filesystem.h b/lib/include/duckdb/web/io/buffered_filesystem.h
+index fca12e3..5ef41d4 100644
+--- a/lib/include/duckdb/web/io/buffered_filesystem.h
++++ b/lib/include/duckdb/web/io/buffered_filesystem.h
+@@ -102,6 +102,12 @@ class BufferedFileSystem : public duckdb::FileSystem {
+     /// Sync a file handle to disk
+     void FileSync(duckdb::FileHandle &handle) override;
+ 
++    /// Whether the inner filesystem can serve this path.
++    ///
++    /// durelate: `VirtualFileSystem::FindFileSystem` asks this of the default
++    /// filesystem before it demands an extension for a remote path.
++    bool CanHandleFile(const string &path) override { return filesystem_.CanHandleFile(path); }
++
+     /// Returns the file size of a file handle, returns -1 on error
+     int64_t GetFileSize(duckdb::FileHandle &handle) override;
+     /// Returns the file last modified time of a file handle, returns timespec with zero on all attributes on error
+diff --git a/lib/include/duckdb/web/io/web_filesystem.h b/lib/include/duckdb/web/io/web_filesystem.h
+index 007af11..2e14375 100644
+--- a/lib/include/duckdb/web/io/web_filesystem.h
++++ b/lib/include/duckdb/web/io/web_filesystem.h
+@@ -299,6 +299,14 @@ class WebFileSystem : public duckdb::FileSystem {
+    protected:
+     /// Return the name of the filesytem. Used for forming diagnosis messages.
+     std::string GetName() const override;
++
++    /// The schemes this filesystem serves through the host runtime.
++    ///
++    /// durelate: without this, `VirtualFileSystem::FindFileSystem` refuses a
++    /// remote path before it ever reaches us — it demands the httpfs extension
++    /// for `https://`. This filesystem *is* the HTTP client here: the host
++    /// fetches the bytes and we serve them.
++    bool CanHandleFile(const std::string &path) override;
+     /// Write the s3 config to a rapidJSON value
+     static rapidjson::Value writeS3Config(DuckDBConfigOptions &extension_options,
+                                           rapidjson::Document::AllocatorType allocator);
+diff --git a/lib/js-stubs.js b/lib/js-stubs.js
+index e34bd13..e83816f 100644
+--- a/lib/js-stubs.js
++++ b/lib/js-stubs.js
+@@ -1,4 +1,10 @@
+ addToLibrary({
++    // DuckDB asks the platform which CPU it is on when it sizes its thread pool.
++    // There is no scheduler here and no threads either (DUCKDB_NO_THREADS=1), so
++    // zero is the honest answer: "this is one CPU". Without it the link leaves
++    // the symbol undefined and emscripten's stub aborts the module the first
++    // time anything calls it.
++    sched_getcpu: () => 0,
+     duckdb_web_test_platform_feature__sig: 'ii',
+     duckdb_web_test_platform_feature: function (feature) {
+         return globalThis.DUCKDB_RUNTIME.testPlatformFeature(Module, feature);
+diff --git a/lib/src/config.cc b/lib/src/config.cc
+index 155bca8..fd9da61 100644
+--- a/lib/src/config.cc
++++ b/lib/src/config.cc
+@@ -17,7 +17,7 @@ enum PlatformFeature : uint32_t {
+ };
+ 
+ /// The runtime function to check runtime features
+-#ifdef EMSCRIPTEN
++#ifdef __EMSCRIPTEN__
+ extern "C" bool duckdb_web_test_platform_feature(uint32_t feature);
+ #else
+ bool duckdb_web_test_platform_feature(uint32_t _feature) { return false; }
+diff --git a/lib/src/io/web_filesystem.cc b/lib/src/io/web_filesystem.cc
+index fba0631..55b0a17 100644
+--- a/lib/src/io/web_filesystem.cc
++++ b/lib/src/io/web_filesystem.cc
+@@ -59,7 +59,7 @@ static void ClearLocalStates() {
+ }
+ 
+ /// Stub the filesystem for native tests
+-#ifndef EMSCRIPTEN
++#ifndef __EMSCRIPTEN__
+ /// This is only used for tests.
+ static std::unique_ptr<duckdb::FileSystem> NATIVE_FS = duckdb::FileSystem::CreateLocal();
+ /// Get or open a file and throw if something is off
+@@ -101,7 +101,7 @@ struct OpenedFile {
+     double file_last_modification;
+ };
+ 
+-#ifdef EMSCRIPTEN
++#ifdef __EMSCRIPTEN__
+ #define RT_FN(FUNC, IMPL) extern "C" FUNC;
+ #else
+ #define RT_FN(FUNC, IMPL) FUNC IMPL;
+@@ -1056,6 +1056,15 @@ bool WebFileSystem::OnDiskFile(FileHandle &handle) { return true; }
+ /// Return the name of the filesytem. Used for forming diagnosis messages.
+ std::string WebFileSystem::GetName() const { return "WebFileSystem"; }
+ 
++bool WebFileSystem::CanHandleFile(const std::string &path) {
++    // Only the schemes that reach the host runtime. A bare path is left to the
++    // default filesystem so nothing changes for local files.
++    for (auto prefix : {"http://", "https://", "s3://", "s3a://", "s3n://", "gcs://", "gs://", "r2://"}) {
++        if (path.rfind(prefix, 0) == 0) return true;
++    }
++    return false;
++}
++
+ /// Write the s3 config to a rapidjson value.
+ rapidjson::Value WebFileSystem::writeS3Config(DuckDBConfigOptions &extension_options,
+                                               rapidjson::Document::AllocatorType allocator) {
+diff --git a/lib/src/webdb.cc b/lib/src/webdb.cc
+index 9bdad16..bb90d74 100644
+--- a/lib/src/webdb.cc
++++ b/lib/src/webdb.cc
+@@ -474,7 +474,7 @@ arrow::Status WebDB::Connection::CreateScalarFunction(std::string_view def_json)
+     return arrow::Status::OK();
+ }
+ 
+-#ifndef EMSCRIPTEN
++#ifndef __EMSCRIPTEN__
+ void duckdb_web_udf_scalar_call(WASMResponse*, size_t, const void*, size_t, const void*, size_t) {}
+ #else
+ extern "C" void duckdb_web_udf_scalar_call(WASMResponse* response, size_t function_id, const void* desc_buf,

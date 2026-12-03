@@ -1,0 +1,107 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 40a19e8..1b0d81e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -4,7 +4,14 @@ project(HTTPFsExtension)
+ 
+ add_extension_definitions()
+ 
+-if (NOT EMSCRIPTEN)
++# durelate: emscripten 6 no longer defines the bare `EMSCRIPTEN` macro, and this
++# extension branches on it in both CMake and C++. `CMAKE_SYSTEM_NAME` is the
++# canonical check and does not depend on a macro that moved.
++if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
++  set(DURELATE_WASM 1)
++endif()
++
++if (NOT DURELATE_WASM)
+   add_definitions(-DOVERRIDE_ENCRYPTION_UTILS=1)
+ else()
+   set(DUCKDB_EXTENSION_HTTPFS_LINKED_LIBS "../../third_party/mbedtls/libduckdb_mbedtls.a")
+@@ -14,10 +21,16 @@ if(MINGW)
+   set(OPENSSL_USE_STATIC_LIBS TRUE)
+ endif()
+ 
+-find_package(OpenSSL REQUIRED)
+-find_package(CURL REQUIRED)
+-include_directories(${OPENSSL_INCLUDE_DIR})
+-include_directories(${CURL_INCLUDE_DIRS})
++# durelate: under EMSCRIPTEN this extension links duckdb's bundled mbedtls (see
++# the branch above), so OpenSSL and CURL are not used at all — but both are
++# find_package(REQUIRED) unconditionally, which fails for a wasm toolchain that
++# has neither. The HTTP transport is supplied by the host runtime instead.
++if (NOT DURELATE_WASM)
++  find_package(OpenSSL REQUIRED)
++  find_package(CURL REQUIRED)
++  include_directories(${OPENSSL_INCLUDE_DIR})
++  include_directories(${CURL_INCLUDE_DIRS})
++endif()
+ 
+ include_directories(src/include
+                     ${DUCKDB_MODULE_BASE_DIR}/third_party/httplib)
+@@ -29,7 +42,7 @@ build_static_extension(httpfs ${EXTENSION_SOURCES})
+ set(PARAMETERS "-warnings")
+ build_loadable_extension(httpfs ${PARAMETERS} ${EXTENSION_SOURCES})
+ 
+-if(EMSCRIPTEN)
++if(DURELATE_WASM)
+   target_link_libraries(httpfs_loadable_extension duckdb_mbedtls)
+ else()
+   target_link_libraries(httpfs_loadable_extension duckdb_mbedtls
+diff --git a/src/httpfs_curl_client.cpp b/src/httpfs_curl_client.cpp
+index 334f1c8..578f1e1 100644
+--- a/src/httpfs_curl_client.cpp
++++ b/src/httpfs_curl_client.cpp
+@@ -7,7 +7,7 @@
+ #include <sys/stat.h>
+ #include "duckdb/common/exception/http_exception.hpp"
+ 
+-#ifndef EMSCRIPTEN
++#ifndef __EMSCRIPTEN__
+ #include "httpfs_curl_client.hpp"
+ #endif
+ 
+diff --git a/src/httpfs_extension.cpp b/src/httpfs_extension.cpp
+index 6b8b823..cac8600 100644
+--- a/src/httpfs_extension.cpp
++++ b/src/httpfs_extension.cpp
+@@ -9,7 +9,7 @@
+ #include "crypto.hpp"
+ #endif // OVERRIDE_ENCRYPTION_UTILS
+ 
+-#ifndef EMSCRIPTEN
++#ifndef __EMSCRIPTEN__
+ #include "httpfs_curl_client.hpp"
+ #endif
+ 
+@@ -90,7 +90,7 @@ static void LoadInternal(ExtensionLoader &loader) {
+ 			throw InvalidInputException("Unsupported option for httpfs_client_implementation, only `wasm` and "
+ 			                            "`default` are currently supported for duckdb-wasm");
+ 		}
+-#ifndef EMSCRIPTEN
++#ifndef __EMSCRIPTEN__
+ 		if (value == "curl") {
+ 			if (!config.http_util || config.http_util->GetName() != "HTTPFSUtil-Curl") {
+ 				config.http_util = make_shared_ptr<HTTPFSCurlUtil>();
+diff --git a/src/s3fs.cpp b/src/s3fs.cpp
+index b0d90e7..4ffd315 100644
+--- a/src/s3fs.cpp
++++ b/src/s3fs.cpp
+@@ -22,7 +22,7 @@
+ 
+ #include <iostream>
+ #include <thread>
+-#ifdef EMSCRIPTEN
++#ifdef __EMSCRIPTEN__
+ #define SAME_THREAD_UPLOAD
+ #endif
+ 
+@@ -75,7 +75,7 @@ HTTPHeaders CreateS3Header(string url, string query, string host, string service
+ 	hash_str canonical_request_hash_str;
+ 	if (content_type.length() > 0) {
+ 		signed_headers += "content-type;";
+-#ifdef EMSCRIPTEN
++#ifdef __EMSCRIPTEN__
+ 		res["content-type"] = content_type;
+ #endif
+ 	}
