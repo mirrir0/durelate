@@ -453,6 +453,36 @@ given and carries no graph in the URL, so the graph travels in a header the
 client's secret adds. That is why `POST /quack` is a root route and why no part
 of quack had to be changed to address one object among many.
 
+### A graph, reached as a graph
+
+Quack is DuckDB talking to DuckDB. A `duckdb` object can also reach a `relate`
+object — not for its catalog, but for its engine: `cypher()` is a table function
+inside the wasm module, and the statement it carries runs on the graph that owns
+the data.
+
+```sh
+curl -s -X POST $BASE/graphs/$ANALYST/peer -H "authorization: Bearer $ANALYST_OWNER" \
+  -d '{"alias":"social_graph","url":"'"$BASE"'/graphs/'"$SOCIAL"'","token":"'"$SOCIAL_OWNER"'"}'
+```
+
+```sql
+SELECT p.email, o.spend
+FROM cypher('https://…/graphs/g_…', '
+     MATCH (p:Person) OPTIONAL MATCH (p)<-[:FOLLOWS*1..2]-(f)
+     RETURN p.email AS email, count(DISTINCT f) AS reachable') AS p
+JOIN orders.orders o USING (email);
+```
+
+The scheme is the whole test: `quack:` attaches a catalog, `http(s)://` hands
+over a statement. The token never appears in the SQL — `POST /peer` installs a
+DuckDB secret scoped to the graph's URL, and `cypher()` finds it by address.
+
+What a graph link buys over a federated one: the traversal is the graph's own, so
+`[:FOLLOWS*1..2]` is a pattern instead of a recursive join; and a write is the
+graph's, so `MERGE` runs there during the statement and there is no diff to
+re-read. What it costs: the statement is Cypher, so its result is rows the graph
+chose to project — you cannot join *inside* it, only afterwards.
+
 Two things about the transport are worth knowing. DuckDB's HTTP client is
 synchronous, and a Worker has nothing to block on — so the module suspends the
 wasm stack on `fetch` with JSPI, and only statements that can reach a peer take
@@ -464,7 +494,9 @@ analytics database, joined in one statement and written back to both.
 
 `examples/four-engines/` is the wider version: one DuckDB database reading all
 four engines at once — a graph, Postgres, SQLite and another DuckDB — joined in a
-single statement and written back to each in the form that store understands.
+single statement and written back to each in the form that store understands. It
+reaches the graph twice, once as rows and once as a graph, to show the
+difference.
 
 ### Comparison
 
@@ -480,6 +512,7 @@ single statement and written back to each in the form that store understands.
 | mount a peer's snapshot | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
 | link a live peer | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
 | attach a peer over quack | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
+| run Cypher on a peer graph | **no** (`501`) | **no** (`501`) | **no** (`501`) | yes |
 | fold | checkpoint + slot reclaim | `CHECKPOINT` | nothing | `CHECKPOINT` |
 | schema shape | `graph` | `relational` | `relational` | `relational` |
 | bundle | 3.1 MB gzipped | ~7 MB compressed | none | 6.2 MB gzipped |

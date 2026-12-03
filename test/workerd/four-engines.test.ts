@@ -48,8 +48,10 @@ let ledger: Graph;
 let telemetry: Graph;
 let analyst: Graph;
 
+const BASE = "https://durelate.test";
+
 const call = (path: string, init: RequestInit = {}): Promise<Response> =>
-  SELF.fetch(`https://durelate.test${path}`, init);
+  SELF.fetch(`${BASE}${path}`, init);
 
 const createGraph = async (name: string, engine: string): Promise<Graph> => {
   const minted = await call("/graphs", jsonRequest("POST", { name, engine }, tenantKey));
@@ -57,7 +59,13 @@ const createGraph = async (name: string, engine: string): Promise<Graph> => {
   return (await minted.json()) as Graph;
 };
 
-const run = async (graph: Graph, statement: string, parameters?: unknown[]): Promise<unknown[][]> => {
+// Parameters are named for Cypher and positional for SQL, and the v2 API takes
+// either, so the test does too.
+const run = async (
+  graph: Graph,
+  statement: string,
+  parameters?: Record<string, unknown> | unknown[],
+): Promise<unknown[][]> => {
   const response = await call(
     `/db/${graph.id}/query/v2`,
     jsonRequest("POST", { statement, ...(parameters === undefined ? {} : { parameters }) }, graph.token),
@@ -87,7 +95,21 @@ const installTransport = async (id: string): Promise<void> => {
     const original = globalThis.fetch;
     globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (new URL(url).pathname !== "/quack") return original(input as never, init);
+      const path = new URL(url).pathname;
+
+      // `cypher()` addresses the graph by URL, so the statement arrives at
+      // `/graphs/<id>/query` — the route the Worker would serve.
+      const cypher = /^\/graphs\/([^/]+)\/query$/.exec(path);
+      if (cypher) {
+        const graphs = self.env.GRAPH;
+        return graphs.get(graphs.idFromName(cypher[1]!)).fetch("https://graph.internal/query", {
+          method: "POST",
+          headers: init?.headers as HeadersInit,
+          body: init?.body as BodyInit,
+        });
+      }
+
+      if (path !== "/quack") return original(input as never, init);
       const graphId = new Headers(init?.headers).get("x-durelate-graph") ?? "";
       const graphs = self.env.GRAPH;
       return graphs.get(graphs.idFromName(graphId)).fetch("https://graph.internal/quack", {
@@ -209,6 +231,18 @@ beforeAll(async () => {
     ),
   );
   expect(peer.status).toBe(200);
+
+  // The same graph, reached as a graph: the statement runs on the object that
+  // owns the data instead of the rows travelling here.
+  const cypherPeer = await call(
+    `/graphs/${analyst.id}/peer`,
+    jsonRequest(
+      "POST",
+      { alias: "social_graph", url: `${BASE}/graphs/${social.id}`, token: social.token },
+      analyst.token,
+    ),
+  );
+  expect(cypherPeer.status).toBe(200);
 });
 
 describe("one object, four engines", () => {
@@ -245,6 +279,25 @@ describe("one object, four engines", () => {
     expect(rows).toEqual([
       ["ada@example.com", 2, 700],
       ["grace@example.com", 1, 500],
+    ]);
+  });
+
+  it("asks the graph a question SQL cannot ask, and joins the answer", { timeout: 120_000 }, async () => {
+    const rows = await run(
+      analyst,
+      `SELECT p.email, p.reached_by, o.spend
+       FROM cypher('${BASE}/graphs/${social.id}', '
+            MATCH (p:Person)
+            OPTIONAL MATCH (p)<-[:FOLLOWS*1..2]-(f)
+            RETURN p.email AS email, count(DISTINCT f) AS reached_by
+            ORDER BY email') AS p
+       JOIN (SELECT email, sum(amount) AS spend FROM orders.orders GROUP BY email) o USING (email)
+       ORDER BY p.email`,
+    );
+    expect(rows).toEqual([
+      ["ada@example.com", 3, 770.49],
+      ["edsger@example.com", 0, 275.75],
+      ["grace@example.com", 3, 573.25],
     ]);
   });
 

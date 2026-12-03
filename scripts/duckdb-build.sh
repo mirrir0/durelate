@@ -70,8 +70,18 @@ cd "$DIR"
 # DuckDB's Arrow support goes through its own C data interface — and gtest,
 # gflags and the benchmark suite are for the native library's tests.
 echo "== submodules =="
-git submodule update --init --depth 1 submodules/duckdb submodules/duckdb-nanoarrow \
-  submodules/rapidjson submodules/spdlog submodules/benchmark
+# Only the ones that are missing. A tree that has already been built carries the
+# durelate patches, and `git submodule update` refuses to check out over them —
+# so an unconditional update turns the second build into a failure. That is the
+# common case, not the rare one.
+for submodule in submodules/duckdb submodules/duckdb-nanoarrow submodules/rapidjson \
+                 submodules/spdlog submodules/benchmark; do
+  if [ -d "$submodule" ] && [ -n "$(ls -A "$submodule" 2>/dev/null)" ]; then
+    continue
+  fi
+  echo "  init $submodule"
+  git submodule update --init --depth 1 "$submodule"
+done
 
 # The two patches that make this tree build DuckDB 2.0.1 and ship it in a
 # Worker. They are the whole set: 2.0.1 needs no changes to DuckDB core, unlike
@@ -127,6 +137,25 @@ if [[ -z "${DUCKDB_QUACK_DIR:-}" || ! -d "$DUCKDB_QUACK_DIR/src" ]]; then
 fi
 echo "== quack: $DUCKDB_QUACK_DIR =="
 export DUCKDB_QUACK_DIR
+
+# Relate is part of the build for the same reason, and by the same rule: without
+# it `cypher()` does not exist, and a DuckDB graph cannot run a statement against
+# a graph.
+if [[ -z "${DUCKDB_RELATE_DIR:-}" ]]; then
+  for candidate in "$HOME/src/duckdb-relate" "$ROOT/../duckdb-relate"; do
+    if [[ -d "$candidate/src" ]]; then
+      DUCKDB_RELATE_DIR="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "${DUCKDB_RELATE_DIR:-}" || ! -d "$DUCKDB_RELATE_DIR/src" ]]; then
+  echo "error: duckdb-relate not found. Clone it beside this repo:" >&2
+  echo "  git clone --recurse-submodules git@github.com:mirrir0/duckdb-relate.git $ROOT/../duckdb-relate" >&2
+  exit 1
+fi
+echo "== relate: $DUCKDB_RELATE_DIR =="
+export DUCKDB_RELATE_DIR
 
 if [[ "$SYNC" == yes ]]; then
   DEST="$ROOT/src/duckdb-wasm"

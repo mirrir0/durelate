@@ -287,6 +287,15 @@ export class DuckdbEngine implements GraphEngine {
    * transaction manager behind it, so a write lands there during the statement.
    */
   #peers = new Map<string, { token: string }>();
+  /**
+   * Graphs this database may run Cypher against, by alias.
+   *
+   * A cypher peer is not an attachment: `cypher(url, statement)` is a table
+   * function, and the graph it names runs the statement itself. What is held
+   * here is the URL, so `peers()` can list it; the credential lives in a DuckDB
+   * secret scoped to that URL, which is why it never appears in a statement.
+   */
+  #cyphers = new Map<string, { url: string }>();
   #scratch = 0;
 
   private constructor(sql: SqlStorage) {
@@ -382,7 +391,10 @@ export class DuckdbEngine implements GraphEngine {
    * and a plain `BEGIN` is what starts one.
    */
   #reachesPeer(statement: string): boolean {
-    return statement.includes("quack:") || this.#peers.size > 0;
+    // A statement that names a peer, or any statement at all once one is
+    // attached: the network call happens inside the engine, so the host cannot
+    // see which statement will make it.
+    return statement.includes("quack:") || this.#peers.size > 0 || this.#cyphers.size > 0;
   }
 
   async script(statement: string, params: string | null, options: QueryOptions): Promise<EngineResult[]> {
@@ -889,16 +901,49 @@ export class DuckdbEngine implements GraphEngine {
     this.#peers.set(alias, { token });
   }
 
-  /** Drop a peer. Nothing is written back: the peer already has the writes. */
-  async peerDetach(alias: string): Promise<void> {
-    if (!this.#peers.delete(alias)) return;
+  /**
+   * Give this database a credential for a graph it can run Cypher against.
+   *
+   * The graph is addressed by URL in the statement, so the secret is scoped to
+   * that URL and `cypher()` finds it by address. Nothing is attached and nothing
+   * is copied: the statement runs on the graph, in the graph's own object.
+   */
+  async peerCypher(alias: string, url: string, token: string): Promise<void> {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) throw new Error(`duckdb: ${alias} is not a usable alias`);
+    if (this.#peers.has(alias) || this.#cyphers.has(alias)) {
+      throw new Error(`duckdb: ${alias} is already a peer`);
+    }
+    if (!/^https?:\/\//.test(url)) throw new Error(`duckdb: ${url} is not a graph URL`);
     const db = await this.#ensure();
-    await db.queryAsync(`DETACH ${quoteIdent(alias)}`);
+    // The token is the whole reason this is a call and not a SQL statement: a
+    // credential written into the SQL would be in the audit ring and in every
+    // log the statement passes through.
+    db.query(
+      `CREATE SECRET ${quoteIdent(`durelate_${alias}`)} (TYPE relate, ` +
+        `TOKEN '${token.replaceAll("'", "''")}', SCOPE '${url.replaceAll("'", "''")}')`,
+    );
+    this.#cyphers.set(alias, { url });
   }
 
-  /** The peers this object is attached to. */
-  peers(): { alias: string }[] {
-    return [...this.#peers.keys()].map((alias) => ({ alias }));
+  /** Drop a peer. Nothing is written back: the peer already has the writes. */
+  async peerDetach(alias: string): Promise<void> {
+    if (this.#peers.delete(alias)) {
+      const db = await this.#ensure();
+      await db.queryAsync(`DETACH ${quoteIdent(alias)}`);
+      return;
+    }
+    if (this.#cyphers.delete(alias)) {
+      const db = await this.#ensure();
+      db.query(`DROP SECRET ${quoteIdent(`durelate_${alias}`)}`);
+    }
+  }
+
+  /** The peers this object is attached to, and how. */
+  peers(): { alias: string; kind: "quack" | "cypher"; url?: string }[] {
+    return [
+      ...[...this.#peers.keys()].map((alias) => ({ alias, kind: "quack" as const })),
+      ...[...this.#cyphers.entries()].map(([alias, peer]) => ({ alias, kind: "cypher" as const, url: peer.url })),
+    ];
   }
 
   /**

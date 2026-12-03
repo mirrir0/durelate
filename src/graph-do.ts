@@ -1222,8 +1222,8 @@ export class Graph extends DurableObject<Env> {
   async #peerAttach(request: Request, principal: Principal): Promise<Response> {
     if (principal.kind !== "owner") return fail(403, Codes.forbidden, "owner credential required");
     const engine = await this.#openEngine();
-    if (!engine.descriptor.quack || !engine.peerAttach) {
-      return fail(501, Codes.methodNotAllowed, `the ${engine.descriptor.kind} engine cannot attach a peer`);
+    if (!engine.peerAttach && !engine.peerCypher) {
+      return fail(501, Codes.methodNotAllowed, `the ${engine.descriptor.kind} engine has no peers`);
     }
     const body = (await request.json()) as {
       alias?: unknown;
@@ -1243,14 +1243,35 @@ export class Graph extends DurableObject<Env> {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) {
       return fail(400, Codes.invalidRequest, "alias must be a SQL identifier");
     }
-    if (!url.startsWith("quack:")) return fail(400, Codes.invalidRequest, "url must be a quack: URL");
     if (token.length < 4) return fail(400, Codes.invalidRequest, "token is required");
-    try {
-      await engine.peerAttach(alias, url, token, headers);
-    } catch (error) {
-      return fail(502, Codes.notFound, String((error as Error)?.message ?? error));
+
+    // The scheme says which protocol. `quack:` is another DuckDB's own catalog;
+    // `http(s)://` is a graph this database may run Cypher against. Both are a
+    // peer in the same sense — a live database this object can reach — and
+    // neither copies anything.
+    if (url.startsWith("quack:")) {
+      if (!engine.peerAttach) {
+        return fail(501, Codes.methodNotAllowed, `the ${engine.descriptor.kind} engine cannot attach a peer`);
+      }
+      try {
+        await engine.peerAttach(alias, url, token, headers);
+      } catch (error) {
+        return fail(502, Codes.notFound, String((error as Error)?.message ?? error));
+      }
+      return json({ id: this.#name, alias, url, kind: "quack" });
     }
-    return json({ id: this.#name, alias, url });
+    if (/^https?:\/\//.test(url)) {
+      if (!engine.peerCypher) {
+        return fail(501, Codes.methodNotAllowed, `the ${engine.descriptor.kind} engine cannot run Cypher`);
+      }
+      try {
+        await engine.peerCypher(alias, url, token);
+      } catch (error) {
+        return fail(502, Codes.notFound, String((error as Error)?.message ?? error));
+      }
+      return json({ id: this.#name, alias, url, kind: "cypher" });
+    }
+    return fail(400, Codes.invalidRequest, "url must be a quack: URL or a graph URL");
   }
 
   /** Drop a peer. Nothing is written back — the peer already has the writes. */

@@ -188,6 +188,12 @@ const main = async () => {
     token,
     headers: { "X-Durelate-Graph": telemetry.id },
   });
+  // The graph again, this time as a graph: `cypher()` sends the statement to the
+  // object that owns the data, so the traversal is the graph's own and a write
+  // lands there during the statement. A federated link hands over rows; a cypher
+  // peer hands over the statement.
+  await api.peer(analyst, { alias: "social_graph", url: social.url, token: social.token });
+
   table(
     ["alias", "engine", "link", "writes"],
     [
@@ -195,6 +201,7 @@ const main = async () => {
       ["orders", "pglite", "federated", "diff, applied as SQL"],
       ["ledger", "sqlite", "federated", "diff, applied as SQL"],
       ["telemetry", "duckdb", "quack peer", "during the statement"],
+      ["social_graph", "relate", "cypher peer", "on the graph, during the statement"],
     ],
   );
 
@@ -248,7 +255,38 @@ const main = async () => {
   );
   process.stdout.write("  telemetry  written during the statement (quack)\n");
 
-  rule("6. each store answers for itself");
+  rule("6. the graph answers a pattern SQL cannot ask");
+  // `[:FOLLOWS*1..2]` is a two-hop traversal. Over a row dump that is a
+  // recursive join; here it is a pattern, and the graph walks it in one pass.
+  // The rows come back to be joined with Postgres, which is the point — the
+  // graph does what a graph is for and DuckDB does what a database is for.
+  const traversal = await api.query(
+    analyst,
+    `SELECT p.email, p.reached_by, o.spend
+     FROM cypher('${social.url}', '
+          MATCH (p:Person)
+          OPTIONAL MATCH (p)<-[:FOLLOWS*1..2]-(f)
+          RETURN p.email AS email, count(DISTINCT f) AS reached_by
+          ORDER BY email') AS p
+     JOIN (SELECT email, sum(amount) AS spend FROM orders.orders GROUP BY email) o USING (email)
+     ORDER BY p.email`,
+  );
+  table(["email", "reachable within 2 hops", "spend (Postgres)"], traversal.values);
+
+  // And a write only the graph can make: the gold member follows everyone she
+  // does not already follow. The analyst has the tier; the graph has the edges,
+  // and MERGE is what makes it "does not already".
+  const merged = await api.query(
+    analyst,
+    `SELECT * FROM cypher('${social.url}', '
+          MATCH (a:Person), (b:Person)
+          WHERE a.tier = "gold" AND a <> b
+          MERGE (a)-[:FOLLOWS]->(b)', 'read_write')`,
+  );
+  const created = String(merged.values[0]?.[0] ?? "").match(/"relationships_created":(\d+)/)?.[1] ?? "?";
+  process.stdout.write(`  social      ${created} edge(s) created by the graph itself\n`);
+
+  rule("7. each store answers for itself");
   const settled = await api.query(orders, "SELECT email, spend, orders FROM scores ORDER BY email");
   table(["email", "spend (Postgres NUMERIC)", "orders"], settled.values);
   const paid = await api.query(ledger, "SELECT email, paid FROM settled ORDER BY email");
@@ -258,7 +296,7 @@ const main = async () => {
   const sessions = await api.query(telemetry, "SELECT email, seconds FROM scores ORDER BY email");
   table(["email", "seconds (DuckDB)"], sessions.values);
 
-  rule("7. clean up");
+  rule("8. clean up");
   for (const graph of [analyst, telemetry, ledger, orders, social]) await api.destroy(graph);
   process.stdout.write("  five databases archived\n\n");
 };

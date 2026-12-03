@@ -562,13 +562,14 @@ export const openapi = (origin: string) => ({
     },
     "/graphs/{id}/peer": {
       post: {
-        summary: "Attach another database over quack (owner, duckdb only)",
+        summary: "Give this database a live peer (owner, duckdb only)",
         description:
-          "Not a mount and not a federated link. A mount copies bytes and a federated link copies " +
-          "rows; a peer is the other object's own catalog with its transaction manager behind it, so " +
-          "a write lands there during the statement and a rollback reaches it. `url` is a `quack:` " +
-          "URL; `headers` carry whatever the host needs to route the request, which for durelate is " +
-          "`X-Durelate-Graph`.",
+          "The scheme says which protocol. A `quack:` URL attaches the other object's own catalog, " +
+          "with its transaction manager behind it, so a write lands there during the statement and a " +
+          "rollback reaches it; `headers` carry whatever the host needs to route the request, which " +
+          "for durelate is `X-Durelate-Graph`. An `http(s)://` graph URL installs a credential " +
+          "scoped to it instead, so `cypher(url, statement)` can run on that graph — the statement " +
+          "travels and nothing is copied. Neither is a mount (bytes) or a federated link (rows).",
         security: [{ owner: [] }],
         parameters: [idPath],
         requestBody: jsonBody({
@@ -576,8 +577,13 @@ export const openapi = (origin: string) => ({
           required: ["alias", "url", "token"],
           properties: {
             alias: { type: "string", description: "a SQL identifier to attach it under" },
-            url: { type: "string", description: "a quack: URL, e.g. quack:example.workers.dev:443" },
-            token: { type: "string", description: "the peer's quack token" },
+            url: {
+              type: "string",
+              description:
+                "a quack: URL (quack:example.workers.dev:443) to attach a catalog, " +
+                "or a graph URL (https://…/graphs/g_…) to run Cypher on it",
+            },
+            token: { type: "string", description: "the peer's quack token, or the graph's credential" },
             headers: {
               type: "object",
               additionalProperties: { type: "string" },

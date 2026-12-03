@@ -1,0 +1,65 @@
+diff --git a/lib/cmake/duckdb.cmake b/lib/cmake/duckdb.cmake
+--- a/lib/cmake/duckdb.cmake
++++ b/lib/cmake/duckdb.cmake
+@@ -26,6 +26,9 @@
+ if(DEFINED ENV{DUCKDB_QUACK_DIR})
+   list(APPEND DUCKDB_STATICALLY_LINKED quack)
+ endif()
++if(DEFINED ENV{DUCKDB_RELATE_DIR})
++  list(APPEND DUCKDB_STATICALLY_LINKED relate)
++endif()
+ string(REPLACE ";" "$<SEMICOLON>" DUCKDB_STATICALLY_LINKED_PACKED "${DUCKDB_STATICALLY_LINKED}")
+ 
+ # Version DuckDB reports and uses as extension folder, e.g. v2.0.0-alpha44357 (empty: derived by DuckDB)
+@@ -124,6 +127,12 @@
+   target_link_libraries(duckdb INTERFACE ${install_dir}/lib/libquack_extension.a)
+ endif()
+ 
++# Same rule as quack: an archive joins the link because something names it, and
++# the describe function that registers the extension lives in that archive.
++if(DEFINED ENV{DUCKDB_RELATE_DIR})
++  target_link_libraries(duckdb INTERFACE ${install_dir}/lib/librelate_extension.a)
++endif()
++
+ target_include_directories(
+   duckdb
+   INTERFACE ${DUCKDB_INCLUDE_DIR}
+diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
+--- a/lib/CMakeLists.txt
++++ b/lib/CMakeLists.txt
+@@ -310,6 +310,12 @@
+   # way json and parquet are registered: DuckDB's generated static loader only
+   # knows the extensions in STATICALLY_LINK_EXTENSIONS, which is core_functions.
+   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DDUCKDB_QUACK_EXTENSION")
++endif()
++
++if(DEFINED ENV{DUCKDB_RELATE_DIR})
++  # Relate, for the same reason: `cypher()` is a table function, and a table
++  # function that is never registered is a function that does not exist.
++  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DDUCKDB_RELATE_EXTENSION")
+ endif()
+ 
+ # ---------------------------------------------------------------------------
+diff --git a/lib/src/webdb.cc b/lib/src/webdb.cc
+--- a/lib/src/webdb.cc
++++ b/lib/src/webdb.cc
+@@ -85,6 +85,9 @@
+ extern "C" int32_t duckdb_extension_httplib_describe(duckdb_extension_descriptor* descriptor);
+ #if defined(DUCKDB_QUACK_EXTENSION)
+ extern "C" int32_t duckdb_extension_quack_describe(duckdb_extension_descriptor* descriptor);
++#endif
++#if defined(DUCKDB_RELATE_EXTENSION)
++extern "C" int32_t duckdb_extension_relate_describe(duckdb_extension_descriptor* descriptor);
+ #endif
+ namespace duckdb {
+ 
+@@ -99,6 +102,9 @@
+ #if defined(DUCKDB_QUACK_EXTENSION)
+         duckdb_register_static_extension(duckdb_extension_quack_describe);
+ #endif
++#if defined(DUCKDB_RELATE_EXTENSION)
++        duckdb_register_static_extension(duckdb_extension_relate_describe);
++#endif
+     }
+ } _static_extensions_init;
+ }  // namespace

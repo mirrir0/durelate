@@ -248,10 +248,19 @@ export interface GraphEngine {
    * so a statement here can write there, and a rollback reaches it.
    */
   peerAttach?(alias: string, url: string, token: string, headers?: Record<string, string>): Promise<void>;
+  /**
+   * Give this database a credential for a graph it can run Cypher against.
+   *
+   * Not an attachment: `cypher(url, statement)` is a table function, and the
+   * graph it names runs the statement itself. The host hands over a credential
+   * scoped to that URL, so the token stays out of the SQL and the graph that
+   * owns the data decides what the statement may do.
+   */
+  peerCypher?(alias: string, url: string, token: string): Promise<void>;
   /** Drop a peer. Nothing is written back: the peer already has the writes. */
   peerDetach?(alias: string): Promise<void>;
   /** The peers currently attached, if the engine has any. */
-  peers?(): { alias: string }[];
+  peers?(): { alias: string; kind?: "quack" | "cypher"; url?: string }[];
   /**
    * Answer one quack protocol request, returning the response bytes.
    *
