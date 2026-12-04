@@ -689,6 +689,17 @@ Folding is host-driven because the wasm build has no timer thread:
   database written once and then left alone still folds;
 - **every export**, which folds first, as does `POST /graphs/:id/checkpoint`.
 
+A fold is not free in the currency Cloudflare bills. A graph's file is stored as
+128 KiB chunk rows, and a fold **rewrites all of them** — every fold deletes and
+re-inserts the whole file image, and a delete counts as a row written. So one
+writing statement on a 10 MB database costs roughly 160 rows, before the audit
+ring's one. On the Workers **Free** plan the budget is **100 000 rows written per
+day**, which resets at **00:00 UTC**; that is a few dozen statements on a graph
+that size, not a few thousand. A stack that is idle does not spend it — the alarm
+re-arms only while there is unfolded work — but a busy one hits the ceiling and
+every write then fails with `Exceeded allowed rows written in Durable Objects
+free tier` until the next reset.
+
 For `relate`, a freed slot keeps its bytes (the VFS pushes the id onto a freelist
 and never truncates), so folding is a checkpoint plus a reclaim that reads the
 catalog and truncates the slots it no longer names. Exports use the live-slot
