@@ -689,16 +689,22 @@ Folding is host-driven because the wasm build has no timer thread:
   database written once and then left alone still folds;
 - **every export**, which folds first, as does `POST /graphs/:id/checkpoint`.
 
-A fold is not free in the currency Cloudflare bills. A graph's file is stored as
-128 KiB chunk rows, and a fold **rewrites all of them** — every fold deletes and
-re-inserts the whole file image, and a delete counts as a row written. So one
-writing statement on a 10 MB database costs roughly 160 rows, before the audit
-ring's one. On the Workers **Free** plan the budget is **100 000 rows written per
-day**, which resets at **00:00 UTC**; that is a few dozen statements on a graph
-that size, not a few thousand. A stack that is idle does not spend it — the alarm
-re-arms only while there is unfolded work — but a busy one hits the ceiling and
-every write then fails with `Exceeded allowed rows written in Durable Objects
-free tier` until the next reset.
+A fold is not free in the currency Cloudflare bills, and the four engines do not
+cost the same. A graph's bytes live in rows — 128 KiB chunks for `duckdb`, 8 KiB
+pages for `pglite` and for the `relate` shim — and only `duckdb` rewrites all of
+them: `#persist` deletes the file's chunks and re-inserts them on every fold, and
+a delete counts as a row written. So a writing statement on a `duckdb` graph
+costs about `2 × size / 128 KiB` rows. `pglite` and `relate` write only the pages
+and chunks they touch; `sqlite` writes no image at all, because its rows *are*
+the storage.
+
+On the Workers **Free** plan the budget is **100 000 rows written per day**,
+reset at **00:00 UTC**, so the four-engine example — five graphs of a few KB — is
+a few hundred rows, and a day holds hundreds of runs. What it is not is a budget
+for a large `duckdb` graph: 50 MB is 400 chunks, so 800 rows per writing
+statement. An idle stack spends nothing, because the alarm re-arms only while
+there is unfolded work; an over-budget one fails every write with `Exceeded
+allowed rows written in Durable Objects free tier` until the reset.
 
 For `relate`, a freed slot keeps its bytes (the VFS pushes the id onto a freelist
 and never truncates), so folding is a checkpoint plus a reclaim that reads the
